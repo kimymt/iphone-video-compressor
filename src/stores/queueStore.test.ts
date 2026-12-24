@@ -11,6 +11,7 @@ import {
   _setWorkerImplsForTest,
   _resetWorkerImplsForTest,
 } from './queueStore';
+import * as indexeddb from '../db/indexeddb';
 import { loadAllQueueItems, saveQueueItem, _resetDbCacheForTest } from '../db/indexeddb';
 import {
   installMockOpfs,
@@ -252,6 +253,113 @@ describe('queueStore', () => {
       await useQueueStore.getState().init();
       const items2 = useQueueStore.getState().items;
       expect(items1).toBe(items2);
+    });
+
+    it('並行した init() は 1 回だけ復元する', async () => {
+      await saveQueueItem(makeItem('persisted', 'queued'));
+      await Promise.all([
+        useQueueStore.getState().init(),
+        useQueueStore.getState().init(),
+      ]);
+      await flush();
+      expect(useQueueStore.getState().initialized).toBe(true);
+      expect(useQueueStore.getState().items.map((i) => i.id)).toEqual(['persisted']);
+      expect(mockEnv.jobs.filter((j) => j.options.id === 'persisted')).toHaveLength(1);
+    });
+  });
+
+  describe('init() と add() の起動レース', () => {
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    /** init() を IndexedDB 復元の途中で止め、add() と重ねられるようにする。 */
+    function gateInitOnGetSetting(): { release: () => void } {
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const originalGetSetting = indexeddb.getSetting.bind(indexeddb);
+      vi.spyOn(indexeddb, 'getSetting').mockImplementation(async (key) => {
+        await gate;
+        return originalGetSetting(key);
+      });
+      return { release };
+    }
+
+    it('init 開始前に add() しても同一 item の変換ジョブは 1 本だけ', async () => {
+      const add = await useQueueStore.getState().add([new File(['hello'], 'early-h264.mov')], 'compat-h264');
+      if (!add.ok) throw new Error('add failed');
+      const id = add.addedIds[0]!;
+      await flush();
+      expect(mockEnv.jobs.filter((j) => j.options.id === id)).toHaveLength(1);
+      expect(useQueueStore.getState().initialized).toBe(true);
+
+      await useQueueStore.getState().init();
+      await flush();
+      expect(mockEnv.jobs.filter((j) => j.options.id === id)).toHaveLength(1);
+      expect(useQueueStore.getState().items.find((i) => i.id === id)?.status).toBe('starting');
+
+      mockEnv.succeed(id);
+      await flush();
+      expect(useQueueStore.getState().items.find((i) => i.id === id)?.status).toBe('done');
+      expect(mockEnv.jobs.filter((j) => j.options.id === id)).toHaveLength(1);
+    });
+
+    it('init 実行中に add() しても同一 item の変換ジョブは 1 本だけ', async () => {
+      const { release } = gateInitOnGetSetting();
+      const initPromise = useQueueStore.getState().init();
+      await flush();
+      expect(useQueueStore.getState().initialized).toBe(false);
+
+      const addPromise = useQueueStore.getState().add([new File(['hello'], 'during-init-h264.mov')], 'compat-h264');
+      release();
+      const add = await addPromise;
+      await initPromise;
+      await flush();
+      if (!add.ok) throw new Error('add failed');
+      const id = add.addedIds[0]!;
+
+      expect(mockEnv.jobs.filter((j) => j.options.id === id)).toHaveLength(1);
+      expect(useQueueStore.getState().items.find((i) => i.id === id)?.status).toBe('starting');
+
+      mockEnv.succeed(id);
+      await flush();
+      expect(useQueueStore.getState().items.find((i) => i.id === id)?.status).toBe('done');
+      expect(mockEnv.jobs.filter((j) => j.options.id === id)).toHaveLength(1);
+    });
+
+    it('永続 item がある状態で init 中に add() しても新規 item が in-memory 一覧から消えない', async () => {
+      await saveQueueItem(makeItem('persisted', 'done', {
+        fileName: 'persisted.mov',
+        inputOpfsPath: '',
+        progress: 100,
+        finishedAt: 555,
+        outputOpfsPath: 'outputs/persisted.mp4',
+        outputSize: 30,
+      }));
+
+      const { release } = gateInitOnGetSetting();
+      const initPromise = useQueueStore.getState().init();
+      await flush();
+      expect(useQueueStore.getState().initialized).toBe(false);
+
+      const addPromise = useQueueStore.getState().add([new File(['new'], 'during-init.mov')], 'compat-h264');
+      release();
+      const add = await addPromise;
+      await initPromise;
+      await flush();
+      if (!add.ok) throw new Error('add failed');
+      const id = add.addedIds[0]!;
+
+      const items = useQueueStore.getState().items;
+      expect(items.map((i) => i.fileName).sort()).toEqual(['during-init.mov', 'persisted.mov']);
+      expect(items.find((i) => i.id === 'persisted')?.status).toBe('done');
+      expect(items.find((i) => i.id === id)).toBeDefined();
+      expect(mockEnv.jobs.filter((j) => j.options.id === id)).toHaveLength(1);
+
+      const persisted = await loadAllQueueItems();
+      expect(persisted.map((i) => i.fileName).sort()).toEqual(['during-init.mov', 'persisted.mov']);
     });
   });
 
