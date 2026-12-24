@@ -172,6 +172,9 @@ const removingItemIds = new Set<string>();
 const runningJobs = new Map<string, Promise<void>>();
 const removalTasks = new Map<string, Promise<void>>();
 const pendingSaves = new Map<string, Promise<void>>();
+// init() は IndexedDB 読込〜 items 置換まで非同期。並行呼び出しと、完了前の add() を
+// 同じ Promise に載せて直列化する。失敗時は再試行できるようクリアする。
+let initInFlight: Promise<void> | null = null;
 
 // 遅れて完了した進捗保存が、削除済みのレコードを復活させないよう順序を固定する。
 function saveQueueItem(item: QueueItem): Promise<void> {
@@ -327,40 +330,53 @@ export const useQueueStore = create<QueueStoreState & QueueStoreActions>((set, g
 
   async init() {
     if (get().initialized) return;
-    const raw = await loadAllQueueItems();
-    const items = await resetInProgressItems(raw);
-    const hevcBenchSlowdown = (await getSetting<boolean | null>('hevcBenchSlowdown')) ?? null;
-    const parallelism = computeParallelism();
-    set({
-      items,
-      parallelism,
-      hevcBenchSlowdown,
-      initialized: true,
-    });
-    // V2.x (A1): transcode worker を parallelism ぶん pre-spawn する。
-    // 初回 add() の cold-start (500ms〜2s) を払わずに済む。
-    // 失敗 (Worker spawn 例外) は致命的でない (acquireWorker で lazy spawn にフォールバック)。
-    try {
-      prewarmTranscodePool(parallelism);
-    } catch {
-      /* prewarm 失敗は無視。後続の acquire で lazy spawn される。 */
-    }
-    // 前回途中で止まった削除は圧縮として再開しない。失敗時は行を残す。
-    await Promise.allSettled(items.filter((i) => i.deletionPending).map((i) => get().remove(i.id)));
-    // 圧縮済みの元動画の清掃も、パスを保持したまま再試行する。
-    for (const item of get().items) {
-      if (item.status === 'done' && item.inputOpfsPath && !item.deletionPending) {
-        const cleaned = await tryDeleteFromOpfs(item.inputOpfsPath);
-        await transition(set, get, item.id, {
-          inputOpfsPath: cleaned ? '' : item.inputOpfsPath,
-          cleanupFailed: !cleaned,
+    if (!initInFlight) {
+      initInFlight = (async () => {
+        const raw = await loadAllQueueItems();
+        const items = await resetInProgressItems(raw);
+        const hevcBenchSlowdown = (await getSetting<boolean | null>('hevcBenchSlowdown')) ?? null;
+        const parallelism = computeParallelism();
+        set({
+          items,
+          parallelism,
+          hevcBenchSlowdown,
+          initialized: true,
         });
-      }
+        // V2.x (A1): transcode worker を parallelism ぶん pre-spawn する。
+        // 初回 add() の cold-start (500ms〜2s) を払わずに済む。
+        // 失敗 (Worker spawn 例外) は致命的でない (acquireWorker で lazy spawn にフォールバック)。
+        try {
+          prewarmTranscodePool(parallelism);
+        } catch {
+          /* prewarm 失敗は無視。後続の acquire で lazy spawn される。 */
+        }
+        // 前回途中で止まった削除は圧縮として再開しない。失敗時は行を残す。
+        await Promise.allSettled(items.filter((i) => i.deletionPending).map((i) => get().remove(i.id)));
+        // 圧縮済みの元動画の清掃も、パスを保持したまま再試行する。
+        for (const item of get().items) {
+          if (item.status === 'done' && item.inputOpfsPath && !item.deletionPending) {
+            const cleaned = await tryDeleteFromOpfs(item.inputOpfsPath);
+            await transition(set, get, item.id, {
+              inputOpfsPath: cleaned ? '' : item.inputOpfsPath,
+              cleanupFailed: !cleaned,
+            });
+          }
+        }
+        get().processNext();
+      })().catch((error) => {
+        initInFlight = null;
+        throw error;
+      });
     }
-    get().processNext();
+    await initInFlight;
   },
 
   async add(files, preset) {
+    // App.tsx は initialized 前でも FilePicker を出す。init() 完了前に add すると
+    // processNext がジョブを起動し、続く init() が starting を queued に戻して
+    // 同一 ID の変換を二重起動する。また init() のスナップショット置換で、
+    // 追加直後の item が in-memory 一覧から消える。どちらも init 完了後に倒す。
+    await get().init();
     const totalSize = files.reduce((sum, f) => sum + f.size, 0);
     const okQuota = await hasEnoughQuota(totalSize);
     if (!okQuota) {
@@ -618,6 +634,8 @@ export const useQueueStore = create<QueueStoreState & QueueStoreActions>((set, g
   },
 
   processNext() {
+    // 起動復元が終わる前に queued を走らせると、init() のリセットと二重起動になる。
+    if (!get().initialized) return;
     const state = get();
     const running = state.items.filter(
       (i) => (i.status === 'starting' || i.status === 'processing') &&
@@ -625,7 +643,7 @@ export const useQueueStore = create<QueueStoreState & QueueStoreActions>((set, g
     ).length;
 
     const queued = state.items
-      .filter((i) => i.status === 'queued' && !i.deletionPending && !removingItemIds.has(i.id))
+      .filter((i) => i.status === 'queued' && !i.deletionPending && !removingItemIds.has(i.id) && !runningJobs.has(i.id))
       .sort((a, b) => a.addedAt - b.addedAt);
 
     if (queued.length === 0) {
@@ -901,6 +919,7 @@ export function _resetQueueStoreForTest(): void {
   removalTasks.clear();
   removingItemIds.clear();
   pendingSaves.clear();
+  initInFlight = null;
   _resetWorkerPoolForTest();
   useQueueStore.setState({
     items: [],
