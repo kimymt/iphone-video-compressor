@@ -1,17 +1,20 @@
 # Cloudflare Pages security headers for https://ivc.mymt.casa
 #
 # 設計方針:
-# - クライアント完結 PWA なので外部リソース取得は皆無
-# - React は inline `style={}` を多用するため style-src に 'unsafe-inline' を許容
-# - script-src は 'self' のみ (inline script なし、bundled JS のみ)
-# - Web Worker は Vite が blob URL で配信するため worker-src に 'blob:' を許容
-# - <video> プレビューに OPFS の blob URL を使う想定で media-src に 'blob:'
+# - クライアント完結 PWA なので、自分のオリジン以外は何も許可しない
+# - React の `style={}` は CSSOM 経由で適用されるため、style-src に 'unsafe-inline' は要らない
+# - Worker は /assets/ の通常のファイルとして配信され、画像・音声・動画に data: や blob: は使わない
+# - 共有できないときのダウンロード (<a download> + blob: URL) は CSP の対象外
 # - frame-ancestors 'none' で clickjacking 防止
+# - ivc.mymt.casa の HSTS は Cloudflare のゾーン設定が上書きする。ここの値は pages.dev に効く
 #
-# /cso (2026-05-15) の R1 で導入。問題が出たら brand strict 寄りに調整する。
+# 変更したら `npm run test:e2e:ci` を実行する。vite preview が同じヘッダを付けるので、CSP で動かなく
+# なる変更を公開前に見つけられる。Service Worker への反映は vite.config.ts の manifestTransforms を参照。
+#
+# /cso (2026-05-15) の R1 で導入。
 
 /*
-  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; worker-src 'self' blob:; manifest-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; upgrade-insecure-requests
+  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; worker-src 'self'; manifest-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; upgrade-insecure-requests
   X-Frame-Options: DENY
   X-Content-Type-Options: nosniff
   Referrer-Policy: strict-origin-when-cross-origin

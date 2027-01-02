@@ -5,13 +5,21 @@ import react from '@vitejs/plugin-react';
 import { VitePWA } from 'vite-plugin-pwa';
 import pkg from './package.json' with { type: 'json' };
 
+const headersFile = readFileSync(new URL('./public/_headers', import.meta.url), 'utf8');
+
 // Service Worker は HTML と Worker を、取得したときのヘッダ (CSP など) ごとキャッシュから返す。
 // 中身の変わらないファイルは取得し直さないため、public/_headers だけを直して公開しても、導入済みの
 // 端末には古いヘッダが残る。_headers のハッシュを revision に混ぜ、ヘッダの変更でも取得し直させる。
-const headersRevision = createHash('sha256')
-  .update(readFileSync(new URL('./public/_headers', import.meta.url)))
-  .digest('hex')
-  .slice(0, 8);
+const headersRevision = createHash('sha256').update(headersFile).digest('hex').slice(0, 8);
+
+// `vite preview` にも本番と同じヘッダを付け、CSP で動かなくなる変更をブラウザ試験で見つける。
+// upgrade-insecure-requests は、http で開く手元の確認を妨げるので除く。
+const previewHeaders = Object.fromEntries(
+  Array.from(headersFile.matchAll(/^ {2}([\w-]+): (.+)$/gm), ([, name = '', value = '']) => [
+    name,
+    value.replace('; upgrade-insecure-requests', ''),
+  ]),
+);
 
 // Phase 6: PWA 化。VitePWA + Workbox を有効化、autoUpdate 戦略。
 // COEP は mediabunny が SharedArrayBuffer を要求しない構成なので付けていない。
@@ -71,6 +79,7 @@ export default defineConfig({
     }),
   ],
   worker: { format: 'es' },
+  preview: { headers: previewHeaders },
   server: {
     port: 5173,
     // 待ち受けは localhost のみ。`host: true` にすると、`npm run dev` の実行中は同じ Wi-Fi の

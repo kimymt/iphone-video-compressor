@@ -131,3 +131,20 @@ describe('vite.config.ts VitePWA manifest 構成', () => {
     expect(src).toMatch(/purpose:\s*['"]maskable['"]/);
   });
 });
+
+describe('public/_headers', () => {
+  it('CSP は自分のオリジン以外の読み込み・通信・インラインの実行を許可しない', () => {
+    const policy = /^ {2}Content-Security-Policy: (.+)$/m.exec(readBytes('public/_headers').toString('utf8'))?.[1];
+    const directives = new Map(
+      (policy ?? '').split(';').map((directive) => {
+        const [name = '', ...sources] = directive.trim().split(/\s+/);
+        return [name, sources] as const;
+      }),
+    );
+    expect(directives.get('default-src')).toEqual(["'self'"]);
+    expect(directives.get('frame-ancestors')).toEqual(["'none'"]);
+    for (const [name, sources] of directives) {
+      expect(sources.filter((s) => s !== "'self'" && s !== "'none'"), name).toEqual([]);
+    }
+  });
+});
