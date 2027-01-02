@@ -119,6 +119,7 @@ If a new feature does not appear, long-press the home screen icon â†’ "Remove" â
 
 ## Known limitations
 
+- **Supported formats**: MP4 and MOV only (WebM, MKV and others cannot be processed)
 - **iPad landscape / large-screen layout**: Not supported
 - **Output over 1GB**: Switches automatically to download format (iOS share menu often fails at this size)
 - **Editing / ComparePreview**: Not provided (focused on compression)

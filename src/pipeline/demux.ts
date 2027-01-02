@@ -5,7 +5,8 @@
 import {
   Input,
   BlobSource,
-  ALL_FORMATS,
+  MP4,
+  QTFF,
   type InputVideoTrack,
   type InputAudioTrack,
   type Rotation,
@@ -13,6 +14,13 @@ import {
 // VideoColorSpaceInit は WebCodecs の DOM 組み込み型 (lib.dom.d.ts) を直接参照する。
 // mediabunny v1.45 では型再 export されていないため。
 import { isHdrTransfer } from '../lib/color-space';
+
+/**
+ * 受け付けるコンテナは、iPhone が作る MP4 と MOV だけにする (機能要件 1)。
+ * mediabunny の ALL_FORMATS は WebM や HLS を含む 11 形式で、不正なファイルに触れるコードが
+ * 増えるうえ、透過付き WebM の復号は CSP が許可しない blob: の Worker を必要とする。
+ */
+const INPUT_FORMATS = [MP4, QTFF];
 
 // pipeline 内部から参照しやすい別名
 export type VideoTrack = InputVideoTrack;
@@ -73,7 +81,7 @@ export class DemuxError extends Error {
  */
 export async function demuxInput(file: Blob): Promise<DemuxResult> {
   const input = new Input({
-    formats: ALL_FORMATS,
+    formats: INPUT_FORMATS,
     source: new BlobSource(file),
   });
 
