@@ -162,6 +162,7 @@ npm run preview       # vite preview → http://localhost:4173
 npm test                    # Vitest (unit)
 npm run test:e2e            # Playwright (使用 dev 服务器)
 npm run test:e2e:offline    # build + preview 离线验证
+npm run test:e2e:ci         # 与 CI 相同的浏览器测试 (Chromium)
 ```
 
 ### iPhone 实机测试

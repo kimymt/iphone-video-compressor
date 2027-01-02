@@ -648,6 +648,7 @@ effectiveParallelism(preset: Preset): 1 | 2 {
 
 - **Vitest**（unit + 統合）: 純粋関数、ストア、Worker helper、Mock canvas
 - **Playwright**（E2E、WebKit）: 実ブラウザでファイル選択 → 圧縮 → 共有まで
+- **CI**（GitHub Actions、`.github/workflows/test.yml`）: PR ごとに本番依存の監査、unit、ビルド、配信物の検査、Chromium のブラウザ試験（`npm run test:e2e:ci`）を実行する。main への push は検査を待たずに本番へ配信されるため、ルールセットで必須にして使う
 
 ### フィクスチャ動画
 

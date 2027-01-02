@@ -162,6 +162,7 @@ npm run preview       # vite preview → http://localhost:4173
 npm test                    # Vitest (unit)
 npm run test:e2e            # Playwright (against dev server)
 npm run test:e2e:offline    # build + preview for offline verification
+npm run test:e2e:ci         # the browser tests CI runs (Chromium)
 ```
 
 ### Real-device testing on iPhone
