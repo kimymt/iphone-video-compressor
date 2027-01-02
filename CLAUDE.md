@@ -1049,6 +1049,7 @@ mediabunny は新興ライブラリで iOS 26 Safari + HEVC mux の実績が乏�
 36. **アプリごと落ちる動画を自動で再開し続けない**。メモリ不足などでプロセスごと落ちると `catch` は動かず、IndexedDB には `processing` のまま残る。起動時に無条件で `queued` へ戻すと、開くたびに同じ動画で落ち続ける。処理中の項目には削除ボタンも出ないため、サイトデータを消すしか復旧手段がなくなる。`QueueItem.interruptions` で中断回数を数え、`MAX_AUTO_RESUMES`（1 回）を超えたら `failed` で止める。手動リトライで数え直す（`src/stores/queueStore.ts`）
 37. **`cancel` メッセージに応答が返る保証はない**。demux のループに入った Worker は `message` を処理できず、中止も削除もできない「処理中」が残る。`CANCEL_TIMEOUT_MS`（3 秒）で打ち切って `terminate()` し、pool にも戻さない。書き込みロックは `terminate()` の後もしばらく残る（Chromium では実行中の Worker で約 2 秒）ので、出力の削除は解放を待って再試行する（`src/workers/compressor-client.ts` / `src/stores/queueStore.ts`）
 38. **OPFS への書き込みと IndexedDB への登録は別々に失敗する**。書き込み後に登録が失敗すると、画面に出ず利用者が消すこともできない動画が端末に残り、容量も使い続ける。失敗した側で書き込んだファイルを消し、途中でアプリが落ちた場合に備えて `init()` でも清掃する。書き込み失敗時に `close()` を呼ぶと途中までの内容が確定するか別の例外で本来の理由が隠れるため、`abort()` を使う。清掃は Web Locks（`src/platform/importLock.ts`）で別タブの取り込みと排他し、取り込み経路を増やすときは必ず `withImportLock()` の中で行う（`src/db/opfs.ts` / `src/stores/queueStore.ts`）
+39. **`public/_headers` だけを直して公開しても、導入済みの PWA には届かない**。Service Worker は HTML と Worker を、取得したときのヘッダ（CSP など）ごとキャッシュから返し、中身のハッシュが変わらないファイルは取得し直さない。`vite.config.ts` の `manifestTransforms` で `_headers` のハッシュを precache の `revision` に混ぜている。外すと CSP の変更が利用者に届かなくなる（`scripts/check-production-isolation.mjs` が検査する）
 
 ---
 

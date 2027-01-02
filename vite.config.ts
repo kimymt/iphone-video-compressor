@@ -1,11 +1,20 @@
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import { VitePWA } from 'vite-plugin-pwa';
 import pkg from './package.json' with { type: 'json' };
 
+// Service Worker は HTML と Worker を、取得したときのヘッダ (CSP など) ごとキャッシュから返す。
+// 中身の変わらないファイルは取得し直さないため、public/_headers だけを直して公開しても、導入済みの
+// 端末には古いヘッダが残る。_headers のハッシュを revision に混ぜ、ヘッダの変更でも取得し直させる。
+const headersRevision = createHash('sha256')
+  .update(readFileSync(new URL('./public/_headers', import.meta.url)))
+  .digest('hex')
+  .slice(0, 8);
+
 // Phase 6: PWA 化。VitePWA + Workbox を有効化、autoUpdate 戦略。
-// COOP/COEP は mediabunny が SharedArrayBuffer を要求しない構成なので _headers 不要。
-// (将来 mediabunny の SAB 経路を有効にするなら public/_headers を追加する)
+// COEP は mediabunny が SharedArrayBuffer を要求しない構成なので付けていない。
 //
 // V1.1: SettingsSheet のバージョン情報表示用に __APP_VERSION__ を define で注入。
 export default defineConfig({
@@ -44,6 +53,15 @@ export default defineConfig({
         // mediabunny の wasm は配信されない (純 TS 実装) ため `wasm` も除外。
         maximumFileSizeToCacheInBytes: 10 * 1024 * 1024,
         navigateFallback: '/index.html',
+        manifestTransforms: [
+          (entries) => ({
+            manifest: entries.map((entry) =>
+              /\.(?:html|js)$/.test(entry.url)
+                ? { ...entry, revision: `${entry.revision ?? 'asset'}-${headersRevision}` }
+                : entry,
+            ),
+          }),
+        ],
       },
       devOptions: {
         // dev サーバーでも SW を有効化して E2E / 手動検証で挙動を確認できる
