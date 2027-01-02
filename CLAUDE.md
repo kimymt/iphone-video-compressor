@@ -1050,6 +1050,7 @@ mediabunny は新興ライブラリで iOS 26 Safari + HEVC mux の実績が乏�
 37. **`cancel` メッセージに応答が返る保証はない**。demux のループに入った Worker は `message` を処理できず、中止も削除もできない「処理中」が残る。`CANCEL_TIMEOUT_MS`（3 秒）で打ち切って `terminate()` し、pool にも戻さない。書き込みロックは `terminate()` の後もしばらく残る（Chromium では実行中の Worker で約 2 秒）ので、出力の削除は解放を待って再試行する（`src/workers/compressor-client.ts` / `src/stores/queueStore.ts`）
 38. **OPFS への書き込みと IndexedDB への登録は別々に失敗する**。書き込み後に登録が失敗すると、画面に出ず利用者が消すこともできない動画が端末に残り、容量も使い続ける。失敗した側で書き込んだファイルを消し、途中でアプリが落ちた場合に備えて `init()` でも清掃する。書き込み失敗時に `close()` を呼ぶと途中までの内容が確定するか別の例外で本来の理由が隠れるため、`abort()` を使う。清掃は Web Locks（`src/platform/importLock.ts`）で別タブの取り込みと排他し、取り込み経路を増やすときは必ず `withImportLock()` の中で行う（`src/db/opfs.ts` / `src/stores/queueStore.ts`）
 39. **`public/_headers` だけを直して公開しても、導入済みの PWA には届かない**。Service Worker は HTML と Worker を、取得したときのヘッダ（CSP など）ごとキャッシュから返し、中身のハッシュが変わらないファイルは取得し直さない。`vite.config.ts` の `manifestTransforms` で `_headers` のハッシュを precache の `revision` に混ぜている。外すと CSP の変更が利用者に届かなくなる（`scripts/check-production-isolation.mjs` が検査する）
+40. **依存パッケージの警告は `npm audit fix` で消さず、個別に上げる**。`npm audit fix` は Workbox を 7.3.0 に下げて警告を避け、代わりに深刻度の高い `serialize-javascript` 6 系を持ち込む（2027-01 時点）。`npm update <名前>` で修正版のあるものだけを上げ、`npm audit --omit=dev` が 0 件であることと配信物の差分を確かめる。逆に、mediabunny の修正のように `npm audit` に載らない不具合もあるので、動画を解析するパッケージは警告が無くても更新を確認する
 
 ---
 
