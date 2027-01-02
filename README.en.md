@@ -119,10 +119,11 @@ If a new feature does not appear, long-press the home screen icon → "Remove" �
 
 ## Known limitations
 
+- **Supported formats**: MP4 and MOV only (WebM, MKV and others cannot be processed)
 - **iPad landscape / large-screen layout**: Not supported
 - **Output over 1GB**: Switches automatically to download format (iOS share menu often fails at this size)
 - **Editing / ComparePreview**: Not provided (focused on compression)
-- **Mid-stream resume**: If the app is killed during processing, it restarts from the beginning
+- **Mid-stream resume**: If the app is killed during processing, it restarts from the beginning. This happens automatically only once; a video that is interrupted again is stopped until you tap Retry
 
 ---
 
@@ -162,6 +163,7 @@ npm run preview       # vite preview → http://localhost:4173
 npm test                    # Vitest (unit)
 npm run test:e2e            # Playwright (against dev server)
 npm run test:e2e:offline    # build + preview for offline verification
+npm run test:e2e:ci         # the browser tests CI runs (Chromium)
 ```
 
 ### Real-device testing on iPhone
@@ -172,9 +174,11 @@ Use Cloudflare Tunnel to get an HTTPS URL, then open it on iPhone Safari.
 # Terminal A
 npm run dev
 # Terminal B
-cloudflared tunnel --url http://localhost:5173
-# → open the printed xxx.trycloudflare.com on iPhone Safari
+cloudflared tunnel --url http://localhost:5173 --allowed-mail you@example.com
+# → open the printed xxx.trycloudflare.com on iPhone Safari and enter the code sent to your email
 ```
+
+Pass your own address to `--allowed-mail` (requires a `cloudflared` release from October 2026 or later). Without it, anyone who knows the URL can read the files in the repository folder, including uncommitted ones. The dev server listens on localhost only, so devices on the same Wi-Fi cannot open it directly.
 
 Vite 5.4.12+ requires `server.allowedHosts` in `vite.config.ts` to include `.trycloudflare.com`.
 

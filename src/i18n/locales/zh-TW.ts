@@ -56,6 +56,7 @@ export const zhTW: Messages = {
       done: '{inputSize} → {outputSize} ({ratio}%)',
       doneNoOutput: '{size} · 已完成',
       failed: '此影片無法處理',
+      interrupted: '因連續中斷，已停止處理',
       cancelled: '{size} · {status}',
     },
   },

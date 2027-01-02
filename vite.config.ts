@@ -1,11 +1,28 @@
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import { VitePWA } from 'vite-plugin-pwa';
 import pkg from './package.json' with { type: 'json' };
 
+const headersFile = readFileSync(new URL('./public/_headers', import.meta.url), 'utf8');
+
+// Service Worker は HTML と Worker を、取得したときのヘッダ (CSP など) ごとキャッシュから返す。
+// 中身の変わらないファイルは取得し直さないため、public/_headers だけを直して公開しても、導入済みの
+// 端末には古いヘッダが残る。_headers のハッシュを revision に混ぜ、ヘッダの変更でも取得し直させる。
+const headersRevision = createHash('sha256').update(headersFile).digest('hex').slice(0, 8);
+
+// `vite preview` にも本番と同じヘッダを付け、CSP で動かなくなる変更をブラウザ試験で見つける。
+// upgrade-insecure-requests は、http で開く手元の確認を妨げるので除く。
+const previewHeaders = Object.fromEntries(
+  Array.from(headersFile.matchAll(/^ {2}([\w-]+): (.+)$/gm), ([, name = '', value = '']) => [
+    name,
+    value.replace('; upgrade-insecure-requests', ''),
+  ]),
+);
+
 // Phase 6: PWA 化。VitePWA + Workbox を有効化、autoUpdate 戦略。
-// COOP/COEP は mediabunny が SharedArrayBuffer を要求しない構成なので _headers 不要。
-// (将来 mediabunny の SAB 経路を有効にするなら public/_headers を追加する)
+// COEP は mediabunny が SharedArrayBuffer を要求しない構成なので付けていない。
 //
 // V1.1: SettingsSheet のバージョン情報表示用に __APP_VERSION__ を define で注入。
 export default defineConfig({
@@ -44,6 +61,15 @@ export default defineConfig({
         // mediabunny の wasm は配信されない (純 TS 実装) ため `wasm` も除外。
         maximumFileSizeToCacheInBytes: 10 * 1024 * 1024,
         navigateFallback: '/index.html',
+        manifestTransforms: [
+          (entries) => ({
+            manifest: entries.map((entry) =>
+              /\.(?:html|js)$/.test(entry.url)
+                ? { ...entry, revision: `${entry.revision ?? 'asset'}-${headersRevision}` }
+                : entry,
+            ),
+          }),
+        ],
       },
       devOptions: {
         // dev サーバーでも SW を有効化して E2E / 手動検証で挙動を確認できる
@@ -53,11 +79,19 @@ export default defineConfig({
     }),
   ],
   worker: { format: 'es' },
+  preview: { headers: previewHeaders },
   server: {
     port: 5173,
-    host: true,
-    // Cloudflare Tunnel (cloudflared --url http://localhost:5173) で iPhone 実機確認するため。
-    // Vite 5.4.12+ のセキュリティ強化で外部ホストはホワイトリスト化が必要。
+    // 待ち受けは localhost のみ。`host: true` にすると、`npm run dev` の実行中は同じ Wi-Fi の
+    // 端末から、未コミットの動画や .claude/settings.local.json まで無認証で読めてしまう。
+    // iPhone 実機確認は Cloudflare Tunnel で行う (Tunnel は localhost に接続するので影響しない)。
+    host: 'localhost',
+    // Vite 5.4.12+ のホスト検査を通すため、Tunnel のドメインを許可する。
+    // Tunnel の URL は知っている人なら誰でも開けるので、README のとおり --allowed-mail を付けること。
     allowedHosts: ['.trycloudflare.com'],
+    fs: {
+      // エージェントの個人設定を配信しない。指定すると Vite の既定値が置き換わるため、既定値も並べる。
+      deny: ['.env', '.env.*', '*.{crt,pem}', '**/.git/**', '**/.claude/**'],
+    },
   },
 });

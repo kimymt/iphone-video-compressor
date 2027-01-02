@@ -60,6 +60,7 @@ export const ja = {
       done: '{inputSize} → {outputSize} ({ratio}%)',
       doneNoOutput: '{size} · 完了',
       failed: 'この動画は処理できませんでした',
+      interrupted: '続けて中断したため停止しました',
       cancelled: '{size} · {status}',
     },
   },

@@ -119,10 +119,11 @@
 
 ## 已知限制
 
+- **支援的格式**: 僅 MP4 和 MOV (無法處理 WebM、MKV 等格式)
 - **iPad 橫向 / 大螢幕版面配置**: 目前不支援
 - **超過 1GB 的輸出**: iOS 分享選單容易失敗,自動切換為下載格式
 - **編輯功能 / ComparePreview**: 無 (專注於壓縮)
-- **從中斷點復原**: 處理過程中應用程式被終止則會從頭開始
+- **從中斷點復原**: 處理過程中應用程式被終止則會從頭開始。自動重新處理僅限一次,連續中斷的影片會停止處理 (可點擊「重試」重新開始)
 
 ---
 
@@ -162,6 +163,7 @@ npm run preview       # vite preview → http://localhost:4173
 npm test                    # Vitest (unit)
 npm run test:e2e            # Playwright (使用 dev 伺服器)
 npm run test:e2e:offline    # build + preview 離線驗證
+npm run test:e2e:ci         # 與 CI 相同的瀏覽器測試 (Chromium)
 ```
 
 ### iPhone 實機測試
@@ -172,9 +174,11 @@ npm run test:e2e:offline    # build + preview 離線驗證
 # Terminal A
 npm run dev
 # Terminal B
-cloudflared tunnel --url http://localhost:5173
-# → 在 iPhone Safari 中開啟輸出的 xxx.trycloudflare.com
+cloudflared tunnel --url http://localhost:5173 --allowed-mail you@example.com
+# → 在 iPhone Safari 中開啟輸出的 xxx.trycloudflare.com，並輸入郵件中收到的驗證碼
 ```
+
+`--allowed-mail` 請填寫自己的電子郵件地址（需要 2026 年 10 月及以後的 `cloudflared`）。如果不加，任何知道該 URL 的人都能讀取儲存庫資料夾中的檔案，包括未提交的檔案。開發伺服器只監聽 localhost，因此同一 Wi-Fi 下的裝置無法直接開啟。
 
 Vite 5.4.12+ 的主機限制要求 `vite.config.ts` 的 `server.allowedHosts` 包含 `.trycloudflare.com`。
 

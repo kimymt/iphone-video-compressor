@@ -157,6 +157,19 @@ describe('QueueItem — アクション', () => {
     expect(removeSpy).toHaveBeenCalledWith('item-1');
   });
 
+  it('続けて中断して止めた項目は、動画の不具合とは別の文言で理由を伝え、再試行と削除を出す', () => {
+    render(<QueueItemRow item={makeItem('failed', { error: 'interrupted', interruptions: 2 })} />);
+    expect(screen.getByText('続けて中断したため停止しました')).toBeInTheDocument();
+    expect(screen.queryByText('この動画は処理できませんでした')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /再試行/ })).toBeEnabled();
+    expect(screen.getByRole('button', { name: /削除/ })).toBeEnabled();
+  });
+
+  it('自動再開後に別の理由で失敗した項目は、通常の失敗として表示する', () => {
+    render(<QueueItemRow item={makeItem('failed', { error: 'decode error', interruptions: 1 })} />);
+    expect(screen.getByText('この動画は処理できませんでした')).toBeInTheDocument();
+  });
+
   it('failed の Retry ボタンタップで queueStore.retry(id) を呼ぶ', () => {
     const retrySpy = vi.spyOn(useQueueStore.getState(), 'retry');
     render(<QueueItemRow item={makeItem('failed', { error: 'x' })} />);

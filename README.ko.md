@@ -119,10 +119,11 @@ iPhone 본체 측면 스위치와 음량을 확인해 주세요.
 
 ## 알려진 제한 사항
 
+- **지원 형식**: MP4와 MOV만 지원 (WebM, MKV 등은 처리할 수 없습니다)
 - **iPad 가로 화면 / 큰 화면 레이아웃**: 현재 미지원
 - **1GB 초과 출력**: iOS 공유 메뉴에서 실패하기 쉬워 자동으로 다운로드 형식으로 전환
 - **편집 기능 / ComparePreview**: 없음 (압축에 특화)
-- **중단 지점부터 재개**: 처리 중 앱이 종료되면 처음부터 다시 시작됩니다
+- **중단 지점부터 재개**: 처리 중 앱이 종료되면 처음부터 다시 시작됩니다. 자동 재시작은 한 번뿐이며, 연속으로 중단된 동영상은 멈춥니다 ("재시도"로 다시 시작할 수 있습니다)
 
 ---
 
@@ -162,6 +163,7 @@ npm run preview       # vite preview → http://localhost:4173
 npm test                    # Vitest (unit)
 npm run test:e2e            # Playwright (dev 서버 사용)
 npm run test:e2e:offline    # build + preview로 오프라인 검증
+npm run test:e2e:ci         # CI와 동일한 브라우저 테스트 (Chromium)
 ```
 
 ### iPhone 실기기 동작 확인
@@ -172,9 +174,11 @@ Cloudflare Tunnel로 HTTPS URL을 발급받아 iPhone Safari에서 엽니다.
 # Terminal A
 npm run dev
 # Terminal B
-cloudflared tunnel --url http://localhost:5173
-# → 출력된 xxx.trycloudflare.com을 iPhone Safari에서 열기
+cloudflared tunnel --url http://localhost:5173 --allowed-mail you@example.com
+# → 출력된 xxx.trycloudflare.com을 iPhone Safari에서 열고 이메일로 받은 확인 코드를 입력
 ```
+
+`--allowed-mail`에는 본인의 이메일 주소를 지정합니다 (2026년 10월 이후의 `cloudflared` 필요). 지정하지 않으면 URL을 아는 누구나 저장소 폴더의 파일을 커밋하지 않은 것까지 읽을 수 있습니다. 개발 서버는 localhost에서만 대기하므로 같은 Wi-Fi의 기기에서 직접 열 수 없습니다.
 
 Vite 5.4.12+의 호스트 제한에 따라 `vite.config.ts`의 `server.allowedHosts`에 `.trycloudflare.com`이 포함되어 있습니다.
 

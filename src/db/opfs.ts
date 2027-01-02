@@ -31,6 +31,7 @@ function splitPath(path: string): [string, string] {
 /**
  * File を OPFS の inputs/{id}.{ext} に書き込み、パス文字列を返す。
  * 元の拡張子を保持する (.mov / .mp4 / .heic など)。
+ * 失敗したときはファイルを残さない。
  */
 export async function writeInputToOpfs(file: File, id: string): Promise<string> {
   // Experimental until iOS device measurements satisfy the adoption criteria.
@@ -48,12 +49,21 @@ export async function writeInputToOpfs(file: File, id: string): Promise<string> 
   const ext = extractExtension(file.name);
   const fileName = `${id}.${ext}`;
   const dir = await getSubDir(INPUTS_DIR);
-  const handle = await dir.getFileHandle(fileName, { create: true });
-  const writable = await handle.createWritable();
   try {
-    await writable.write(file);
-  } finally {
-    await writable.close();
+    const handle = await dir.getFileHandle(fileName, { create: true });
+    const writable = await handle.createWritable();
+    try {
+      await writable.write(file);
+      await writable.close();
+    } catch (error) {
+      // close() は途中までの内容を確定保存するため、失敗時は abort() で捨てる。
+      await writable.abort().catch(() => {});
+      throw error;
+    }
+  } catch (error) {
+    // getFileHandle() が作ったファイルも消す。id は取り込みごとに新しいので、既存の動画は消さない。
+    await dir.removeEntry(fileName).catch(() => {});
+    throw error;
   }
   return `${INPUTS_DIR}/${fileName}`;
 }
@@ -98,20 +108,24 @@ export async function getOpfsWritable(path: string): Promise<FileSystemWritableF
 }
 
 /**
- * outputs/ ディレクトリ内のすべてのファイル名を列挙。
- * Phase 4 で「キュー復元時に中途出力をクリーンアップ」する際に使う。
+ * inputs/ と outputs/ にあるファイルのパスを列挙する。
+ * 起動時に、対応する項目が無いファイルを探すために使う。
  */
-export async function listOutputs(): Promise<string[]> {
-  try {
-    const dir = await getSubDir(OUTPUTS_DIR);
-    const names: string[] = [];
-    for await (const [name] of dir as unknown as AsyncIterable<[string, FileSystemHandle]>) {
-      names.push(name);
+export async function listStoredFiles(): Promise<string[]> {
+  const root = await getRootDir();
+  const paths: string[] = [];
+  for (const dirName of [INPUTS_DIR, OUTPUTS_DIR]) {
+    let dir: FileSystemDirectoryHandle;
+    try {
+      dir = await root.getDirectoryHandle(dirName);
+    } catch {
+      continue; // まだ 1 件も書いていない
     }
-    return names;
-  } catch {
-    return [];
+    for await (const [name] of dir as unknown as AsyncIterable<[string, FileSystemHandle]>) {
+      paths.push(`${dirName}/${name}`);
+    }
   }
+  return paths;
 }
 
 /**

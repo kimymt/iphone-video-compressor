@@ -19,7 +19,12 @@ export default defineConfig({
     locale: 'ja-JP',
   },
   projects: [
-    { name: 'chromium-preview', testMatch: '**/offline.spec.ts', use: { ...devices['Desktop Chrome'], locale: 'ja-JP' } },
+    {
+      name: 'chromium-preview',
+      testIgnore: '**/cache.spec.ts',
+      // 既定の headless shell には H.264 エンコーダが無く、csp.spec.ts の圧縮が動かない。
+      use: { ...devices['Desktop Chrome'], channel: 'chromium', locale: 'ja-JP' },
+    },
     {
       name: 'webkit-iphone-preview',
       // This WebKit build fails browser fetch under offline emulation even

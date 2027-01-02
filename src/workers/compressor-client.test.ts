@@ -2,8 +2,8 @@
 // Web Worker をモック (EventTarget + postMessage spy) して、
 // runTranscodeJob の Promise 解決パターンを検証する。
 
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { runTranscodeJob, peekFile } from './compressor-client';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { CANCEL_TIMEOUT_MS, runTranscodeJob, peekFile } from './compressor-client';
 import type { PeekMeta, WorkerRequest, WorkerResponse } from './messages';
 import type { Preset } from '../lib/types';
 
@@ -255,6 +255,62 @@ describe('runTranscodeJob — cancel/done race (main side)', () => {
     worker.emit({ type: 'done', id: 'job-1', outputSize: 1, durationSec: 1 });
     expect(onProgress).toHaveBeenCalledTimes(1);
   });
+
+  describe('中止に応答しない Worker', () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it('期限を過ぎたら workerStuck 付きの cancelled で resolve する', async () => {
+      const controller = new AbortController();
+      const settled = vi.fn();
+      const p = runTranscodeJob(worker, makeOpts({ signal: controller.signal }));
+      void p.then(settled);
+      controller.abort();
+
+      await vi.advanceTimersByTimeAsync(CANCEL_TIMEOUT_MS - 1);
+      expect(settled).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+
+      await expect(p).resolves.toEqual({ kind: 'cancelled', workerStuck: true });
+      // 止めるのは pool を管理する queueStore の役目
+      expect(worker.terminate).not.toHaveBeenCalled();
+    });
+
+    it('開始前に中止されていた場合も同じ期限で打ち切る', async () => {
+      const controller = new AbortController();
+      controller.abort();
+      const p = runTranscodeJob(worker, makeOpts({ signal: controller.signal }));
+      await vi.advanceTimersByTimeAsync(CANCEL_TIMEOUT_MS);
+      await expect(p).resolves.toEqual({ kind: 'cancelled', workerStuck: true });
+    });
+
+    it.each([
+      [{ type: 'cancelled', id: 'job-1' }, { kind: 'cancelled' }],
+      [
+        { type: 'done', id: 'job-1', outputSize: 1, durationSec: 1 },
+        { kind: 'done', outputSize: 1, durationSec: 1 },
+      ],
+    ] as const)('期限内に $0.type が届けばその結果を使い、タイマーを残さない', async (msg, expected) => {
+      const controller = new AbortController();
+      const p = runTranscodeJob(worker, makeOpts({ signal: controller.signal }));
+      controller.abort();
+      await vi.advanceTimersByTimeAsync(CANCEL_TIMEOUT_MS - 1);
+      worker.emit(msg);
+      await expect(p).resolves.toStrictEqual(expected);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('中止していなければ、時間がかかっても打ち切らない', async () => {
+      const settled = vi.fn();
+      void runTranscodeJob(worker, makeOpts({ signal: new AbortController().signal })).then(settled);
+      await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
+      expect(settled).not.toHaveBeenCalled();
+    });
+  });
 });
 
 // ----- worker error -----
@@ -404,7 +460,11 @@ describe('peekFile — V2.x (A2) 投機的 demux', () => {
 
       await vi.advanceTimersByTimeAsync(10_000);
 
-      await expect(p).resolves.toEqual({ kind: 'peekFailed', error: 'peek timed out' });
+      await expect(p).resolves.toEqual({
+        kind: 'peekFailed',
+        error: 'peek timed out',
+        timedOut: true,
+      });
     } finally {
       vi.useRealTimers();
     }

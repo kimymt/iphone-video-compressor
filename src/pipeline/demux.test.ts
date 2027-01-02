@@ -32,7 +32,8 @@ const mocks = vi.hoisted(() => {
 vi.mock('mediabunny', () => ({
   Input: mocks.InputCtor,
   BlobSource: mocks.BlobSourceCtor,
-  ALL_FORMATS: [],
+  MP4: 'mp4',
+  QTFF: 'mov',
 }));
 
 import { demuxInput, DemuxError, isHdrColorSpace, effectiveLongEdge } from './demux';

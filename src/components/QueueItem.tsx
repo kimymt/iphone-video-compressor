@@ -27,7 +27,7 @@ import {
   Trash2,
   RefreshCw,
 } from 'lucide-react';
-import { useQueueStore } from '../stores/queueStore';
+import { MAX_AUTO_RESUMES, useQueueStore } from '../stores/queueStore';
 import { formatBytes, formatDuration } from '../lib/format';
 import { estimatedOutputSize, findPreset } from '../lib/presets';
 import { useT } from '../i18n';
@@ -271,7 +271,7 @@ function tryEstimateOutputSize(item: QueueItem): number | null {
  * - queued/starting: 入力サイズ + ラベル (durationSec 取得済みなら「→ 約 {予測}」)
  * - processing: 入力サイズ + ETA / 予測サイズ (どちらも利用可能なら ETA 優先)
  * - done: 入力 → 出力 + 圧縮率
- * - failed: 「この動画は処理できません」(CLAUDE.md S10)
+ * - failed: 「この動画は処理できません」(CLAUDE.md S10)。続けて中断した項目は理由を分けて伝える
  * - cancelled: 入力サイズ + ラベル
  *
  * V2.x (D2): peek (A2) で得た `durationSec` を使って queued/starting/processing 中も
@@ -341,6 +341,8 @@ function renderSubText(
       return t('queueItem.sub.doneNoOutput', { size: formatBytes(item.inputSize) });
     }
     case 'failed':
+      // 自動再開を止めただけで、動画が壊れているとは限らない。
+      if ((item.interruptions ?? 0) > MAX_AUTO_RESUMES) return t('queueItem.sub.interrupted');
       // M6: 旧実装は {error} 補間で Worker 内部の英語例外メッセージ
       // (NotSupportedError 等) を生で UI に出していて i18n が破れていた。
       // ユーザ向けには「処理できませんでした」のみ表示し、raw error は

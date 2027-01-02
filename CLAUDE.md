@@ -30,7 +30,7 @@ iOS 26 専用の、サーバーレスで動く動画圧縮 PWA を実装して�
 5. 完了した動画は Web Share API で写真ライブラリや他アプリに直接共有できる
 6. PWA としてホーム画面に追加でき、スタンドアロン起動できる
 7. 処理中はスクリーンロックされても処理が継続する
-8. アプリを再起動してもキュー状態は復元される（処理中だったものは `queued` にリセットして再処理）
+8. アプリを再起動してもキュー状態は復元される（処理中だったものは `queued` にリセットして再処理。自動の再処理は 1 回までで、続けて中断したものは `failed` で止めて手動リトライを待つ）
 
 ---
 
@@ -463,7 +463,7 @@ export async function getOpfsWritable(path: string): Promise<FileSystemWritableF
 
 入力ファイルは元の拡張子（`.mov` / `.mp4`）を保持。出力は常に `outputs/{id}.mp4`。
 
-**入力ファイルライフサイクル**: `status: 'done'` への遷移時に `inputs/{id}.{ext}` を削除（ストレージ節約）。done 後は input が無いので retry はグレーアウト（UI 側で disable）。
+**入力ファイルライフサイクル**: `status: 'done'` への遷移時に `inputs/{id}.{ext}` を削除（ストレージ節約）。done 後は input が無いので retry はグレーアウト（UI 側で disable）。書き込みや IndexedDB への登録に失敗した動画は、その場で削除する。
 
 ### `src/db/indexeddb.ts`
 
@@ -586,6 +586,7 @@ type WorkerResponse =
 - **cancel/done レース対策**:
   - Worker 側: `cancel` 受信時にすでに `done` を post 済みなら `cancelled` を送らない
   - メイン側: `cancelled` 受信後に届く `done` / `failed` / `progress` は無視
+- **中止に応答しない Worker**: 3 秒以内に応答がなければメイン側で `cancelled` とし、Worker を `terminate()` して pool から捨てる
 
 ### `src/stores/queueStore.ts`
 
@@ -625,8 +626,10 @@ effectiveParallelism(preset: Preset): 1 | 2 {
 `init()` の追加処理:
 - IndexedDB から `items` 復元
 - `status === 'processing' || 'starting'` のアイテムを `'queued'` に戻し、`progress=0`、`startedAt=undefined`
+- 中断した回数を `interruptions` に数え、2 回続けて中断したアイテムは `'queued'` ではなく `'failed'` にする
 - 該当 `outputOpfsPath` を OPFS から削除
 - `localStorage` の `hevcBenchSlowdown` を読み戻す
+- 対応する項目が無い `inputs/{id}.*` と `outputs/{id}.*` を OPFS から削除（取り込み中に落ちたときの残り）。別タブの取り込み中は行わない
 
 `add()` の追加処理:
 - `storage.hasEnoughQuota(file.size)` を事前チェック、false なら「容量が不足しています」エラー
@@ -646,6 +649,7 @@ effectiveParallelism(preset: Preset): 1 | 2 {
 
 - **Vitest**（unit + 統合）: 純粋関数、ストア、Worker helper、Mock canvas
 - **Playwright**（E2E、WebKit）: 実ブラウザでファイル選択 → 圧縮 → 共有まで
+- **CI**（GitHub Actions、`.github/workflows/test.yml`）: PR ごとに本番依存の監査、unit、ビルド、配信物の検査、Chromium のブラウザ試験（`npm run test:e2e:ci`）を実行する。main への push は検査を待たずに本番へ配信されるため、ルールセットで必須にして使う
 
 ### フィクスチャ動画
 
@@ -1039,9 +1043,14 @@ mediabunny は新興ライブラリで iOS 26 Safari + HEVC mux の実績が乏�
 30. **Wake Lock 失敗時は診断情報を UI に出すこと**。「画面 ON 失敗」だけだと `NotAllowedError` か `NotSupportedError` か区別不能で原因究明できない。`WakeLockManager.lastError` を公開し、Indicator に inline 表示 + `data-error-name` 属性 + `title` 属性 + `aria-label` で読めるようにする（v0.9.1 の PR #3、`src/components/WakeLockIndicator.tsx`）
 31. **file picker キャンセル時に `change` が発火しないので Wake Lock が leak する**。`click` で acquire した後にユーザがキャンセルすると `change` イベントは飛ばず、画面 ON のまま残り続ける。60 秒タイマーで `release()` する fallback を入れる（v0.9.1 の PR #4、`src/components/FilePicker.tsx`）
 32. **iPhone 側面の Ring/Silent スイッチが Silent だと WebAudio は完全無音**。`AVAudioSession.category = 'ambient'` の仕様で、Web 側から override する API は存在しない。アプリ側ではトラブルシュート文言（Ring に倒して音量を上げる）を README / UI に出すしかない
-33. **`VideoEncoder` の最初のフレームに `{ keyFrame: true }` を渡さないと、動画は再生できるがサムネイルが真っ白になる**。WebKit (iOS Safari) の VideoEncoder は自動で先頭 IDR を挿入しない実装。プレイヤーは最初の keyframe までシークして再生開始するので動画は OK だが、サムネイル抽出器は「先頭フレーム = timestamp 0」をデコードしようとして失敗する。修正: `encoder.encode(frame, frameIndex === 0 ? { keyFrame: true } : undefined)`。さらに 2 秒ごとに IDR を強制すると Photos の scrub やシーク性能も改善（`KEYFRAME_INTERVAL_US = 2_000_000`、`shouldForceKeyframe` 関数を `transcode.ts` に実装）。ビットレートコストは HEVC で 2-3% 程度なので品質より優先
+33. **映像は必ず 0 秒から始める**。0 秒より後に始まると、muxer が映像トラックの先頭に何も映らない区間（empty edit）を入れる。すると再生はできるのに iOS のサムネイルが真っ白になる（2027-01、直すと表示されることを iPhone 実機で確認）。AAC の音声は準備サンプルのぶん 0 秒より前から始まる（iPhone は 2112 サンプルで約 0.04 秒）ため、音声に合わせて映像もずらすと必ずこうなる。映像の時刻は動かさず、音声だけを負の時刻のまま mux する（mediabunny が音声側のエディットリストで隠す）。0 秒より前の映像は `VideoSampleSink.samples(0)` で除く。書き出すと、切り取って隠した冒頭が復活する。v1.1.0 では「最初のフレームがキーフレームでない」ことを原因と考えたが、mediabunny は最初のパケットがキーフレームでなければ例外にするので、説明がつかなかった。`{ keyFrame: true }` を最初と 2 秒ごとに渡す処理（`KEYFRAME_INTERVAL_US`）は、Photos の scrub とシークのために残す（`src/pipeline/transcode.ts`、試験は `tests/ios27/timing.spec.ts`）
 34. **`<input type=file>.click()` も iOS Safari の transient user activation 制約下にある**。`await` を挟むと file picker が silent drop され、ユーザのタップに何も起きない（v1.2.3 で実機 iPhone から再現報告: 起動直後 + cancel 後の 2 回目タップで picker が開かない）。ハマりどころ #29 の Wake Lock と同根だが、`navigator.wakeLock.request()` は `acquire()` 内で同期 call すれば await の後でも届くのに対し、`input.click()` 自体が同期で発火する必要がある。修正: `handleClick` を非 async にして、`wakeLockManager.acquire()` → `inputRef.current.value = ''` → `inputRef.current.click()` → `void unlockAudio()` の順で同期発火（v1.2.3 PR、`src/components/FilePicker.tsx`）。加えて、前回値が残っていると iOS Safari は picker 再表示を skip する（同じファイル選択でも `change` が飛ばない既知の挙動と同根）ので、click の直前に必ず `value = ''` でリセットする
 35. **投機的 demux (`peek`) はキュー投入を待たせない**。`durationSec` は推定サイズ表示のための任意情報であり、`queueStore.add()` で `peekFile()` を `await` すると、Worker の無応答や突然死で動画選択後の画面が止まる。OPFS 書き込みと並列に開始しつつ、item を先に state / IndexedDB へ追加して transcode を起動し、結果だけを後から反映する。`peekFile()` は `error` / `messageerror` / `postMessage` の同期例外 / 10 秒タイムアウトの全経路で `peekFailed` に settle させる。遅延結果は、圧縮側が確定済みの `durationSec` を上書きせず、削除中・削除済み item を永続化層へ復活させない（v1.2.4、`src/stores/queueStore.ts` / `src/workers/compressor-client.ts`）
+36. **アプリごと落ちる動画を自動で再開し続けない**。メモリ不足などでプロセスごと落ちると `catch` は動かず、IndexedDB には `processing` のまま残る。起動時に無条件で `queued` へ戻すと、開くたびに同じ動画で落ち続ける。処理中の項目には削除ボタンも出ないため、サイトデータを消すしか復旧手段がなくなる。`QueueItem.interruptions` で中断回数を数え、`MAX_AUTO_RESUMES`（1 回）を超えたら `failed` で止める。手動リトライで数え直す（`src/stores/queueStore.ts`）
+37. **`cancel` メッセージに応答が返る保証はない**。demux のループに入った Worker は `message` を処理できず、中止も削除もできない「処理中」が残る。`CANCEL_TIMEOUT_MS`（3 秒）で打ち切って `terminate()` し、pool にも戻さない。書き込みロックは `terminate()` の後もしばらく残る（Chromium では実行中の Worker で約 2 秒）ので、出力の削除は解放を待って再試行する（`src/workers/compressor-client.ts` / `src/stores/queueStore.ts`）
+38. **OPFS への書き込みと IndexedDB への登録は別々に失敗する**。書き込み後に登録が失敗すると、画面に出ず利用者が消すこともできない動画が端末に残り、容量も使い続ける。失敗した側で書き込んだファイルを消し、途中でアプリが落ちた場合に備えて `init()` でも清掃する。書き込み失敗時に `close()` を呼ぶと途中までの内容が確定するか別の例外で本来の理由が隠れるため、`abort()` を使う。清掃は Web Locks（`src/platform/importLock.ts`）で別タブの取り込みと排他し、取り込み経路を増やすときは必ず `withImportLock()` の中で行う（`src/db/opfs.ts` / `src/stores/queueStore.ts`）
+39. **`public/_headers` だけを直して公開しても、導入済みの PWA には届かない**。Service Worker は HTML と Worker を、取得したときのヘッダ（CSP など）ごとキャッシュから返し、中身のハッシュが変わらないファイルは取得し直さない。`vite.config.ts` の `manifestTransforms` で `_headers` のハッシュを precache の `revision` に混ぜている。外すと CSP の変更が利用者に届かなくなる（`scripts/check-production-isolation.mjs` が検査する）
+40. **依存パッケージの警告は `npm audit fix` で消さず、個別に上げる**。`npm audit fix` は Workbox を 7.3.0 に下げて警告を避け、代わりに深刻度の高い `serialize-javascript` 6 系を持ち込む（2027-01 時点）。`npm update <名前>` で修正版のあるものだけを上げ、`npm audit --omit=dev` が 0 件であることと配信物の差分を確かめる。逆に、mediabunny の修正のように `npm audit` に載らない不具合もあるので、動画を解析するパッケージは警告が無くても更新を確認する
 
 ---
 

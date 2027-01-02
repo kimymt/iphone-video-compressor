@@ -1,7 +1,7 @@
 {
   "name": "iphone-video-compressor",
   "private": true,
-  "version": "1.2.4",
+  "version": "1.2.5",
   "license": "MIT",
   "type": "module",
   "scripts": {
@@ -14,13 +14,14 @@
     "test:e2e": "playwright test",
     "test:e2e:ui": "playwright test --ui",
     "test:e2e:offline": "playwright test --config playwright.preview.config.ts",
+    "test:e2e:ci": "playwright test --config playwright.ci.config.ts",
     "icons": "node scripts/generate-icons.mjs",
     "icons:verify": "node scripts/verify-icons-deterministic.mjs"
   },
   "dependencies": {
     "idb": "^8.0.0",
     "lucide-react": "^0.460.0",
-    "mediabunny": "^1.0.0",
+    "mediabunny": "^1.66.8",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "zustand": "^4.5.5"
@@ -38,7 +39,7 @@
     "@vitest/ui": "^5.0.5",
     "autoprefixer": "^10.4.20",
     "fake-indexeddb": "^6.2.5",
-    "jsdom": "^25.0.1",
+    "jsdom": "^28.1.0",
     "postcss": "^8.4.49",
     "tailwindcss": "^3.4.14",
     "typescript": "~5.6.3",

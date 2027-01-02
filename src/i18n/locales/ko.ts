@@ -55,6 +55,7 @@ export const ko: Messages = {
       done: '{inputSize} → {outputSize} ({ratio}%)',
       doneNoOutput: '{size} · 완료',
       failed: '이 동영상은 처리할 수 없습니다',
+      interrupted: '연속으로 중단되어 멈췄습니다',
       cancelled: '{size} · {status}',
     },
   },

@@ -7,7 +7,7 @@
 //  - dir[Symbol.asyncIterator]() → [name, handle] のペアを返す
 //  - file.createWritable()
 //  - file.getFile()
-//  - writable.write(data)、writable.close()
+//  - writable.write(data)、writable.close()、writable.abort()
 
 /** 任意の BlobPart を ArrayBuffer に変換 (JSDOM の nested Blob 不具合を回避) */
 async function partToArrayBuffer(data: BlobPart): Promise<ArrayBuffer> {
@@ -38,6 +38,21 @@ function mergeBuffers(parts: ArrayBuffer[]): ArrayBuffer {
   return merged.buffer;
 }
 
+type WriteStage = 'createWritable' | 'write' | 'close';
+let injectedFailure: { stage: WriteStage; error: Error } | null = null;
+
+/** 次に指定の段階へ達したとき、一度だけ失敗させる。 */
+export function failNextWriteAt(stage: WriteStage, error: Error): void {
+  injectedFailure = { stage, error };
+}
+
+function throwInjectedFailure(stage: WriteStage): void {
+  if (injectedFailure?.stage !== stage) return;
+  const { error } = injectedFailure;
+  injectedFailure = null;
+  throw error;
+}
+
 class MockWritable {
   private parts: ArrayBuffer[] = [];
   private file: MockFile;
@@ -49,14 +64,21 @@ class MockWritable {
 
   async write(data: BlobPart): Promise<void> {
     if (this.closed) throw new DOMException('writable closed', 'InvalidStateError');
+    throwInjectedFailure('write');
     const buf = await partToArrayBuffer(data);
     this.parts.push(buf);
   }
 
   async close(): Promise<void> {
     if (this.closed) return;
+    throwInjectedFailure('close');
     this.closed = true;
     this.file.setData(mergeBuffers(this.parts));
+  }
+
+  /** 書きかけの内容を捨てる。close() と違い、ファイルには何も反映されない。 */
+  async abort(): Promise<void> {
+    this.closed = true;
   }
 }
 
@@ -73,6 +95,7 @@ class MockFile {
   }
 
   async createWritable(): Promise<MockWritable> {
+    throwInjectedFailure('createWritable');
     // OPFS の createWritable はデフォルトで既存内容を消す。
     this.data = new ArrayBuffer(0);
     return new MockWritable(this);
@@ -146,6 +169,7 @@ export function getMockRoot(): MockDir {
 
 export function resetMockOpfs(): void {
   root.reset();
+  injectedFailure = null;
 }
 
 export function installMockOpfs(): void {
