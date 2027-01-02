@@ -115,12 +115,9 @@ function ensureEven(n: number): number {
 /**
  * keyframe (IDR) を強制する間隔 (microseconds)。2 秒 = 2_000_000us。
  *
- * CLAUDE.md ハマりどころ 33: WebKit (iOS Safari) の VideoEncoder は最初のフレームを
- * 自動 IDR にしないので、サムネイル抽出器がデコードできず真っ白になる。
- * 解決: 最初のフレーム + 2 秒ごとに `{ keyFrame: true }` を渡す。
- *
- * 副次効果: シーク性能向上 (Photos の scrub も滑らか)、AirDrop 先での
- * サムネ表示、Files アプリ / Finder の Quick Look も正常に。
+ * 最初のフレーム + 2 秒ごとに `{ keyFrame: true }` を渡し、シーク性能を上げる
+ * (Photos の scrub も滑らかになる)。サムネイルが真っ白になる問題は、これではなく
+ * 映像を 0 秒から始めることで防ぐ (CLAUDE.md ハマりどころ 33)。
  *
  * ビットレートコストは HEVC で 2-3% 程度、品質より優先。
  */
@@ -197,12 +194,6 @@ export async function transcode(
     const videoCodec: VideoCodec = opts.preset.codec === 'hevc' ? 'hevc' : 'avc';
     const audioCodec: AudioCodec | null = dem.audioTrack ? 'aac' : null;
 
-    // 入力の最小 start timestamp。一部のソース (ffmpeg edit list 付き MP4 など) は
-    // 最初のフレームの PTS が負になる。mediabunny の Output は negative timestamp を
-    // 拒否するため、video と audio で同じ量だけシフトして A/V sync を保つ。
-    const inputStartSec = await dem.input.getFirstTimestamp();
-    const sharedShiftSec = inputStartSec < 0 ? -inputStartSec : 0;
-
     const { target, getBytesWritten } = createOpfsStreamTarget(outputWritable);
     muxer = await createMuxer(target, {
       videoCodec,
@@ -227,12 +218,12 @@ export async function transcode(
         : { passthrough: false, reason: 'no audio track' };
 
     // 音声パイプラインを video と並行で走らせる (両方 await)
-    const videoTask = runVideoPipeline(dem, outputDims, muxer, opts, progress, sharedShiftSec);
+    const videoTask = runVideoPipeline(dem, outputDims, muxer, opts, progress);
     const audioTask =
       dem.audioTrack && muxer.audioSource
         ? audioPassDecision.passthrough
-          ? runAudioPassthrough(dem, muxer, opts, sharedShiftSec, audioPassDecision.decoderConfig)
-          : runAudioPipeline(dem, muxer, opts, sharedShiftSec)
+          ? runAudioPassthrough(dem, muxer, opts, audioPassDecision.decoderConfig)
+          : runAudioPipeline(dem, muxer, opts)
         : Promise.resolve();
     await Promise.all([videoTask, audioTask]);
 
@@ -279,8 +270,6 @@ async function runVideoPipeline(
   muxer: MuxerHandle,
   opts: TranscodeOptions,
   progress: ProgressState,
-  /** A/V 共通 shift (秒)。0 ならシフト無し。負の値は渡されない。 */
-  sharedShiftSec: number,
 ): Promise<void> {
   const inflightCap = MAX_INFLIGHT_FRAMES[opts.preset.codec];
   const encoderConfig = makeVideoEncoderConfig(opts.preset, outputDims, dem.fps);
@@ -319,17 +308,15 @@ async function runVideoPipeline(
   });
   encoder.configure(encoderConfig);
 
-  // A/V 共通シフトを microseconds に変換。VideoFrame.timestamp は整数 microseconds。
-  const timestampShiftUs = Math.round(sharedShiftSec * 1_000_000);
-
   // V2.x: keyframe (IDR) 制御。最初のフレーム + 2 秒ごとに IDR を強制。
-  // WebKit が自動 IDR を入れないためサムネイル真っ白問題を回避する (ハマりどころ 33)。
   let frameIndex = 0;
   let lastKeyframeUs = Number.NEGATIVE_INFINITY;
 
   try {
     const sink = new VideoSampleSink(dem.videoTrack);
-    for await (const sample of sink.samples()) {
+    // samples(0) は、0 秒の時点で表示されるコマから返す。それより前のコマは、写真アプリの
+    // トリミングなどで隠された部分なので書き出さない。
+    for await (const sample of sink.samples(0)) {
       if (opts.signal.aborted) {
         sample[Symbol.dispose]();
         throw new TranscodeCancelledError();
@@ -344,15 +331,15 @@ async function runVideoPipeline(
       let frame = sample.toVideoFrame();
       sample[Symbol.dispose]();
 
-      // negative timestamp を回避するためのシフト適用 (sharedShiftSec が事前計算済み)
-      if (timestampShiftUs > 0) {
-        // new VideoFrame(frame, init) は pixel data を共有 (コピー無し)。
-        // 安価に timestamp だけ書き換えられる。
-        const init: VideoFrameInit = { timestamp: frame.timestamp + timestampShiftUs };
-        if (frame.duration !== null) init.duration = frame.duration;
-        const shifted = new VideoFrame(frame, init);
+      // 先頭のコマは必ず 0 秒に置く (終わりの時刻は変えない)。映像が 0 秒より後に始まると、muxer が
+      // 先頭に空の区間を入れ、iOS のサムネイルが真っ白になる (ハマりどころ 33)。
+      // new VideoFrame(frame, init) は pixel data を共有する (コピー無し)。
+      if (frameIndex === 0 && frame.timestamp !== 0) {
+        const init: VideoFrameInit = { timestamp: 0 };
+        if (frame.duration !== null) init.duration = Math.max(0, frame.timestamp + frame.duration);
+        const pinned = new VideoFrame(frame, init);
         frame.close();
-        frame = shifted;
+        frame = pinned;
       }
 
       // 1. HDR → SDR (BT.2020 → BT.709)
@@ -426,8 +413,6 @@ async function runAudioPipeline(
   dem: DemuxResult,
   muxer: MuxerHandle,
   opts: TranscodeOptions,
-  /** A/V 共通 shift (秒)。0 ならシフト無し。 */
-  sharedShiftSec: number,
 ): Promise<void> {
   if (!dem.audioTrack || !muxer.audioSource) return;
 
@@ -439,10 +424,14 @@ async function runAudioPipeline(
   let encoderError: Error | null = null;
   const pendingAdds: Promise<void>[] = [];
   const audioSource = muxer.audioSource;
+  // 音声は 0 秒の少し前から始まることがある。エンコーダには 0 以上の時刻だけを渡し、書き出すときに
+  // 戻す。映像の時刻は動かさないので、ずれは生じない。
+  let encoderOffsetSec: number | null = null;
   const encoder = new AudioEncoder({
     output: (chunk, metadata) => {
       const packet = EncodedPacket.fromEncodedChunk(chunk);
-      pendingAdds.push(audioSource.add(packet, metadata));
+      const timestamp = packet.timestamp - (encoderOffsetSec ?? 0);
+      pendingAdds.push(audioSource.add(packet.clone({ timestamp }), metadata));
     },
     error: (e) => {
       encoderError = e instanceof Error ? e : new Error(String(e));
@@ -457,7 +446,7 @@ async function runAudioPipeline(
 
   try {
     const sink = new AudioSampleSink(dem.audioTrack);
-    for await (const sample of sink.samples()) {
+    for await (const sample of sink.samples(0)) {
       if (opts.signal.aborted) {
         sample[Symbol.dispose]();
         throw new TranscodeCancelledError();
@@ -466,10 +455,9 @@ async function runAudioPipeline(
         sample[Symbol.dispose]();
         throw new TranscodeError('audio encoder error', encoderError);
       }
-      // A/V 共通 shift を適用 (sample.setTimestamp は秒、in-place 書き換え)
-      if (sharedShiftSec > 0) {
-        sample.setTimestamp(sample.timestamp + sharedShiftSec);
-      }
+      // sample.setTimestamp は秒、in-place 書き換え
+      encoderOffsetSec ??= Math.max(0, -sample.timestamp);
+      if (encoderOffsetSec > 0) sample.setTimestamp(sample.timestamp + encoderOffsetSec);
       const audioData = sample.toAudioData();
       sample[Symbol.dispose]();
       encoder.encode(audioData);
@@ -490,6 +478,13 @@ async function runAudioPipeline(
 // ---- 内部: audio pass-through (V2.x C1) ----
 
 /**
+ * パススルーで残す、0 秒より前の音声の長さ (秒)。AAC は先頭に復号の助走用の準備サンプルを持ち
+ * (iPhone は 2112 サンプルで約 0.04 秒)、プレイヤーは再生せずに捨てる。これより前にあるのは、
+ * 写真アプリのトリミングなどで隠された音声なので書き出さない。
+ */
+const AUDIO_PREROLL_SEC = 0.05;
+
+/**
  * 音声を decode/encode せず、入力 EncodedPacket を muxer に直接渡す。
  *
  * 採用条件は `audioPassthrough.ts` の `decideAudioPassthrough()` が事前判定済み。
@@ -499,9 +494,8 @@ async function runAudioPipeline(
  * - 入力 bitrate ≤ preset target × 0.85
  *
  * AV 同期のロジック:
- * - sharedShiftSec は video pipeline と共通 (負の入力 timestamp を 0 始まりに揃える)
- * - EncodedPacket.timestamp は秒、`clone({ timestamp })` で新規 packet に shift 適用
  * - 入力の packet timestamp をそのまま使うため、再エンコードの量子化ドリフトなし。
+ *   負の timestamp (準備サンプル) は、muxer が音声側のエディットリストで再生対象から外す。
  *   むしろ AudioEncoder.configure(sampleRate) 経由の 1024-sample 量子化を回避する分、
  *   再エンコード経路より同期精度が高い。
  *
@@ -513,8 +507,6 @@ async function runAudioPassthrough(
   dem: DemuxResult,
   muxer: MuxerHandle,
   opts: TranscodeOptions,
-  /** A/V 共通 shift (秒)。0 ならシフト無し。負の値は事前計算で除外済 (上位で max(0, ...))。 */
-  sharedShiftSec: number,
   decoderConfig: AudioDecoderConfig,
 ): Promise<void> {
   if (!dem.audioTrack || !muxer.audioSource) return;
@@ -527,7 +519,8 @@ async function runAudioPassthrough(
 
   // mediabunny の公開 API: `EncodedPacketSink` 経由で packets にアクセス。
   const sink = new EncodedPacketSink(dem.audioTrack);
-  let packet: EncodedPacket | null = await sink.getFirstPacket();
+  let packet: EncodedPacket | null =
+    (await sink.getPacket(-AUDIO_PREROLL_SEC)) ?? (await sink.getFirstPacket());
   if (!packet) return; // 音声 packets が無い (実際には decideAudioPassthrough が弾くはず)
 
   // 初回 add のみ decoderConfig を metadata で渡す (mediabunny ESDS box 構築用)
@@ -536,17 +529,10 @@ async function runAudioPassthrough(
   while (packet) {
     if (opts.signal.aborted) throw new TranscodeCancelledError();
 
-    // sharedShiftSec > 0 のときだけ clone() で timestamp 書き換え。
-    // それ以外は元 packet をそのまま渡してアロケーション節約。
-    const outPacket =
-      sharedShiftSec > 0
-        ? packet.clone({ timestamp: packet.timestamp + sharedShiftSec })
-        : packet;
-
     const meta: EncodedAudioChunkMetadata | undefined = isFirstAdd
       ? { decoderConfig }
       : undefined;
-    await audioSource.add(outPacket, meta);
+    await audioSource.add(packet, meta);
     isFirstAdd = false;
 
     packet = await sink.getNextPacket(packet);
