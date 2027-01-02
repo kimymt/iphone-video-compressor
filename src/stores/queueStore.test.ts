@@ -28,6 +28,7 @@ import type {
 // ---- Worker mock の制御用フィクスチャ ----
 
 type JobController = {
+  worker: Worker;
   options: TranscodeJobOptions;
   resolve: (r: TranscodeJobResult) => void;
   reject: (e: unknown) => void;
@@ -37,23 +38,27 @@ type JobController = {
 /** spawn 履歴と runJob 履歴を蓄積する mock 環境。 */
 class MockWorkerEnv {
   jobs: JobController[] = [];
+  workers: Worker[] = [];
   spawnCount = 0;
 
   spawn = (): Worker => {
     this.spawnCount++;
     // Worker 実体は使わないので最小モック (terminate のみ)
-    return {
+    const worker = {
       terminate: vi.fn(),
       postMessage: vi.fn(),
       addEventListener: vi.fn(),
       removeEventListener: vi.fn(),
       dispatchEvent: vi.fn(),
     } as unknown as Worker;
+    this.workers.push(worker);
+    return worker;
   };
 
-  run = async (_worker: Worker, opts: TranscodeJobOptions): Promise<TranscodeJobResult> => {
+  run = async (worker: Worker, opts: TranscodeJobOptions): Promise<TranscodeJobResult> => {
     return new Promise<TranscodeJobResult>((resolve, reject) => {
       this.jobs.push({
+        worker,
         options: opts,
         resolve,
         reject,
@@ -265,6 +270,57 @@ describe('queueStore', () => {
       expect(useQueueStore.getState().initialized).toBe(true);
       expect(useQueueStore.getState().items.map((i) => i.id)).toEqual(['persisted']);
       expect(mockEnv.jobs.filter((j) => j.options.id === 'persisted')).toHaveLength(1);
+    });
+  });
+
+  describe('処理中にアプリが落ちた項目の自動再開', () => {
+    /** 処理中のままプロセスが落ち、利用者がアプリを開き直した状態を作る。 */
+    async function relaunch(): Promise<void> {
+      _resetQueueStoreForTest();
+      mockEnv = new MockWorkerEnv();
+      _setWorkerImplsForTest(mockEnv.spawn, mockEnv.run);
+      await useQueueStore.getState().init();
+      await flush();
+    }
+    const item = (id: string) => useQueueStore.getState().items.find((i) => i.id === id);
+
+    it('1 回目の中断は自動で再開し、中断した回数を永続化する', async () => {
+      await saveQueueItem(makeItem('a', 'processing', { progress: 40 }));
+      await relaunch();
+      expect(mockEnv.jobs.map((j) => j.options.id)).toEqual(['a']);
+      expect((await loadAllQueueItems())[0]).toMatchObject({ status: 'starting', interruptions: 1 });
+    });
+
+    it('続けて中断した項目は再開せずに failed で止め、ほかの動画の処理は続ける', async () => {
+      await saveQueueItem(makeItem('crasher', 'processing', { addedAt: 1 }));
+      await saveQueueItem(makeItem('next', 'queued', { addedAt: 2 }));
+      await relaunch();
+      expect(mockEnv.jobs.map((j) => j.options.id)).toEqual(['crasher']);
+
+      await relaunch();
+      expect(item('crasher')).toMatchObject({ status: 'failed', interruptions: 2, progress: 0 });
+      expect(mockEnv.jobs.map((j) => j.options.id)).toEqual(['next']);
+
+      // 止めた状態は次の起動でも変わらない
+      await relaunch();
+      expect(item('crasher')?.status).toBe('failed');
+      expect(mockEnv.jobs.map((j) => j.options.id)).toEqual(['next']);
+    });
+
+    it('止めた項目は削除でき、手動で再試行すると回数を数え直す', async () => {
+      await saveQueueItem(makeItem('a', 'starting', { interruptions: 1 }));
+      await saveQueueItem(makeItem('b', 'starting', { interruptions: 1, addedAt: 101 }));
+      await relaunch();
+      expect(mockEnv.jobs).toHaveLength(0);
+
+      await useQueueStore.getState().remove('a');
+      await useQueueStore.getState().retry('b');
+      await flush();
+      expect(useQueueStore.getState().items.map((i) => i.id)).toEqual(['b']);
+      expect(mockEnv.jobs.map((j) => j.options.id)).toEqual(['b']);
+
+      await relaunch();
+      expect(item('b')).toMatchObject({ status: 'starting', interruptions: 1 });
     });
   });
 
@@ -1321,6 +1377,84 @@ describe('queueStore', () => {
       await flush();
       // h264 は HEVC bench の slowdown 影響なし、2 並列起動
       expect(mockEnv.jobs.length).toBe(2);
+    });
+  });
+
+  describe('応答しない Worker の打ち切り', () => {
+    async function addOne(name: string): Promise<string> {
+      const result = await useQueueStore.getState().add([new File(['private'], name)], 'standard-hevc');
+      if (!result.ok) throw new Error('add failed');
+      await flush();
+      return result.addedIds[0]!;
+    }
+
+    it('中止に応答しない Worker は止めて捨て、次の動画は新しい Worker で処理する', async () => {
+      await useQueueStore.getState().init();
+      const id = await addOne('stuck.mov');
+      const stuck = mockEnv.jobs[0]!.worker;
+      const w = await getOpfsWritable(`outputs/${id}.mp4`);
+      await w.write('partial');
+      await w.close();
+
+      await useQueueStore.getState().cancel(id);
+      mockEnv.jobs[0]!.resolve({ kind: 'cancelled', workerStuck: true });
+      await flush();
+
+      expect(stuck.terminate).toHaveBeenCalledOnce();
+      expect(useQueueStore.getState().items[0]).toMatchObject({ status: 'cancelled', cleanupFailed: false });
+      await expect(readFromOpfs(`outputs/${id}.mp4`)).rejects.toThrow();
+
+      await addOne('next.mov');
+      expect(mockEnv.jobs).toHaveLength(2);
+      expect(mockEnv.jobs[1]!.worker).not.toBe(stuck);
+    });
+
+    it('通常の中止では Worker を捨てず、次の動画で再利用する', async () => {
+      await useQueueStore.getState().init();
+      const id = await addOne('a.mov');
+      await useQueueStore.getState().cancel(id);
+      mockEnv.cancel(id);
+      await flush();
+      await addOne('b.mov');
+      expect(mockEnv.jobs[1]!.worker).toBe(mockEnv.jobs[0]!.worker);
+      expect(mockEnv.jobs[0]!.worker.terminate).not.toHaveBeenCalled();
+    });
+
+    it('打ち切り直後に出力のロックが残っていても、解放を待って消す', async () => {
+      await useQueueStore.getState().init();
+      const id = await addOne('stuck.mov');
+      const w = await getOpfsWritable(`outputs/${id}.mp4`);
+      await w.close();
+      const dir = await getMockRoot().getDirectoryHandle('outputs');
+      vi.spyOn(dir, 'removeEntry').mockRejectedValueOnce(
+        new DOMException('locked', 'NoModificationAllowedError'),
+      );
+
+      const removing = useQueueStore.getState().remove(id);
+      await flush();
+      mockEnv.jobs[0]!.resolve({ kind: 'cancelled', workerStuck: true });
+      await removing;
+
+      expect(useQueueStore.getState().items).toEqual([]);
+      expect(await loadAllQueueItems()).toEqual([]);
+      await expect(readFromOpfs(`outputs/${id}.mp4`)).rejects.toThrow();
+      await expect(readFromOpfs(`inputs/${id}.mov`)).rejects.toThrow();
+    });
+
+    it('期限内に終わらない peek の Worker は止め、次の peek は新しい Worker で行う', async () => {
+      const peekWorkers: Worker[] = [];
+      _setWorkerImplsForTest(mockEnv.spawn, mockEnv.run, async (worker) => {
+        peekWorkers.push(worker);
+        return { kind: 'peekFailed', error: 'peek timed out', timedOut: true };
+      });
+      await useQueueStore.getState().init();
+      await addOne('a.mov');
+      await addOne('b.mov');
+      expect(peekWorkers).toHaveLength(2);
+      expect(peekWorkers[0]!.terminate).toHaveBeenCalledOnce();
+      expect(peekWorkers[1]).not.toBe(peekWorkers[0]);
+      // 圧縮中の Worker は巻き込まない
+      expect(mockEnv.jobs[0]!.worker.terminate).not.toHaveBeenCalled();
     });
   });
 

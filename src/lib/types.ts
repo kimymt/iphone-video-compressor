@@ -42,6 +42,8 @@ type QueueItemBase = {
   addedAt: number;
   startedAt?: number;
   finishedAt?: number;
+  /** 処理中にアプリが終了した回数。起動時の自動再開の上限判定に使う。手動リトライで消える。 */
+  interruptions?: number;
   /** processing 中のみセット。Worker の onProgress 由来。terminal で undefined。 */
   etaSec?: number | null;
   /** processing 中の処理済み秒。UI で残り時間表示に使う。terminal で undefined。 */

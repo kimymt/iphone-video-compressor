@@ -30,7 +30,7 @@ iOS 26 専用の、サーバーレスで動く動画圧縮 PWA を実装して�
 5. 完了した動画は Web Share API で写真ライブラリや他アプリに直接共有できる
 6. PWA としてホーム画面に追加でき、スタンドアロン起動できる
 7. 処理中はスクリーンロックされても処理が継続する
-8. アプリを再起動してもキュー状態は復元される（処理中だったものは `queued` にリセットして再処理）
+8. アプリを再起動してもキュー状態は復元される（処理中だったものは `queued` にリセットして再処理。自動の再処理は 1 回までで、続けて中断したものは `failed` で止めて手動リトライを待つ）
 
 ---
 
@@ -586,6 +586,7 @@ type WorkerResponse =
 - **cancel/done レース対策**:
   - Worker 側: `cancel` 受信時にすでに `done` を post 済みなら `cancelled` を送らない
   - メイン側: `cancelled` 受信後に届く `done` / `failed` / `progress` は無視
+- **中止に応答しない Worker**: 3 秒以内に応答がなければメイン側で `cancelled` とし、Worker を `terminate()` して pool から捨てる
 
 ### `src/stores/queueStore.ts`
 
@@ -625,6 +626,7 @@ effectiveParallelism(preset: Preset): 1 | 2 {
 `init()` の追加処理:
 - IndexedDB から `items` 復元
 - `status === 'processing' || 'starting'` のアイテムを `'queued'` に戻し、`progress=0`、`startedAt=undefined`
+- 中断した回数を `interruptions` に数え、2 回続けて中断したアイテムは `'queued'` ではなく `'failed'` にする
 - 該当 `outputOpfsPath` を OPFS から削除
 - `localStorage` の `hevcBenchSlowdown` を読み戻す
 
@@ -1042,6 +1044,8 @@ mediabunny は新興ライブラリで iOS 26 Safari + HEVC mux の実績が乏�
 33. **`VideoEncoder` の最初のフレームに `{ keyFrame: true }` を渡さないと、動画は再生できるがサムネイルが真っ白になる**。WebKit (iOS Safari) の VideoEncoder は自動で先頭 IDR を挿入しない実装。プレイヤーは最初の keyframe までシークして再生開始するので動画は OK だが、サムネイル抽出器は「先頭フレーム = timestamp 0」をデコードしようとして失敗する。修正: `encoder.encode(frame, frameIndex === 0 ? { keyFrame: true } : undefined)`。さらに 2 秒ごとに IDR を強制すると Photos の scrub やシーク性能も改善（`KEYFRAME_INTERVAL_US = 2_000_000`、`shouldForceKeyframe` 関数を `transcode.ts` に実装）。ビットレートコストは HEVC で 2-3% 程度なので品質より優先
 34. **`<input type=file>.click()` も iOS Safari の transient user activation 制約下にある**。`await` を挟むと file picker が silent drop され、ユーザのタップに何も起きない（v1.2.3 で実機 iPhone から再現報告: 起動直後 + cancel 後の 2 回目タップで picker が開かない）。ハマりどころ #29 の Wake Lock と同根だが、`navigator.wakeLock.request()` は `acquire()` 内で同期 call すれば await の後でも届くのに対し、`input.click()` 自体が同期で発火する必要がある。修正: `handleClick` を非 async にして、`wakeLockManager.acquire()` → `inputRef.current.value = ''` → `inputRef.current.click()` → `void unlockAudio()` の順で同期発火（v1.2.3 PR、`src/components/FilePicker.tsx`）。加えて、前回値が残っていると iOS Safari は picker 再表示を skip する（同じファイル選択でも `change` が飛ばない既知の挙動と同根）ので、click の直前に必ず `value = ''` でリセットする
 35. **投機的 demux (`peek`) はキュー投入を待たせない**。`durationSec` は推定サイズ表示のための任意情報であり、`queueStore.add()` で `peekFile()` を `await` すると、Worker の無応答や突然死で動画選択後の画面が止まる。OPFS 書き込みと並列に開始しつつ、item を先に state / IndexedDB へ追加して transcode を起動し、結果だけを後から反映する。`peekFile()` は `error` / `messageerror` / `postMessage` の同期例外 / 10 秒タイムアウトの全経路で `peekFailed` に settle させる。遅延結果は、圧縮側が確定済みの `durationSec` を上書きせず、削除中・削除済み item を永続化層へ復活させない（v1.2.4、`src/stores/queueStore.ts` / `src/workers/compressor-client.ts`）
+36. **アプリごと落ちる動画を自動で再開し続けない**。メモリ不足などでプロセスごと落ちると `catch` は動かず、IndexedDB には `processing` のまま残る。起動時に無条件で `queued` へ戻すと、開くたびに同じ動画で落ち続ける。処理中の項目には削除ボタンも出ないため、サイトデータを消すしか復旧手段がなくなる。`QueueItem.interruptions` で中断回数を数え、`MAX_AUTO_RESUMES`（1 回）を超えたら `failed` で止める。手動リトライで数え直す（`src/stores/queueStore.ts`）
+37. **`cancel` メッセージに応答が返る保証はない**。demux のループに入った Worker は `message` を処理できず、中止も削除もできない「処理中」が残る。`CANCEL_TIMEOUT_MS`（3 秒）で打ち切って `terminate()` し、pool にも戻さない。書き込みロックは `terminate()` の後もしばらく残る（Chromium では実行中の Worker で約 2 秒）ので、出力の削除は解放を待って再試行する（`src/workers/compressor-client.ts` / `src/stores/queueStore.ts`）
 
 ---
 

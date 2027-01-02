@@ -122,7 +122,7 @@ If a new feature does not appear, long-press the home screen icon â†’ "Remove" â
 - **iPad landscape / large-screen layout**: Not supported
 - **Output over 1GB**: Switches automatically to download format (iOS share menu often fails at this size)
 - **Editing / ComparePreview**: Not provided (focused on compression)
-- **Mid-stream resume**: If the app is killed during processing, it restarts from the beginning
+- **Mid-stream resume**: If the app is killed during processing, it restarts from the beginning. This happens automatically only once; a video that is interrupted again is stopped until you tap Retry
 
 ---
 

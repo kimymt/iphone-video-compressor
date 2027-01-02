@@ -19,8 +19,22 @@ import { isTerminalResponse } from './messages';
 
 export type TranscodeJobResult =
   | { kind: 'done'; outputSize: number; durationSec: number }
-  | { kind: 'cancelled' }
+  | {
+      kind: 'cancelled';
+      /**
+       * 中止に応答しないため打ち切った。Worker はまだ動いていて出力ファイルも開いたままなので、
+       * 呼び出し側は pool に戻さず terminate する責任がある。
+       */
+      workerStuck?: true;
+    }
   | { kind: 'failed'; error: string };
+
+/**
+ * 中止を送ってから Worker の応答を待つ時間。解析のループに入った Worker は中止を処理できず、
+ * 期限がないと中止も削除もできない「処理中」の項目が残り続ける。
+ * queueStore の削除待ち (10 秒) より短くすること。
+ */
+export const CANCEL_TIMEOUT_MS = 3_000;
 
 export type TranscodeJobOptions = {
   /** ジョブの一意 ID。Worker と response の id 一致確認に使用。 */
@@ -44,6 +58,7 @@ export type TranscodeJobOptions = {
    * 外部からのキャンセル。abort 時に worker.postMessage({type:'cancel', id}) する。
    * abort 後は worker からの cancelled or done レースに任せる
    * (Worker 側で terminalSent 保証されている)。
+   * CANCEL_TIMEOUT_MS 以内に応答がなければ workerStuck 付きの cancelled で resolve する。
    */
   signal?: AbortSignal;
 };
@@ -82,10 +97,12 @@ export function runTranscodeJob(
   return new Promise<TranscodeJobResult>((resolve) => {
     let resolved = false;
     let abortListener: (() => void) | null = null;
+    let cancelTimer: ReturnType<typeof setTimeout> | undefined;
 
     const finish = (result: TranscodeJobResult): void => {
       if (resolved) return;
       resolved = true;
+      clearTimeout(cancelTimer);
       worker.removeEventListener('message', onMessage);
       worker.removeEventListener('error', onError);
       if (opts.signal && abortListener) {
@@ -132,6 +149,15 @@ export function runTranscodeJob(
     worker.addEventListener('message', onMessage);
     worker.addEventListener('error', onError);
 
+    const requestCancel = (): void => {
+      const cancelMsg: WorkerRequest = { type: 'cancel', id: opts.id };
+      worker.postMessage(cancelMsg);
+      cancelTimer = setTimeout(
+        () => finish({ kind: 'cancelled', workerStuck: true }),
+        CANCEL_TIMEOUT_MS,
+      );
+    };
+
     // 外部 signal → 'cancel' post
     if (opts.signal) {
       if (opts.signal.aborted) {
@@ -143,10 +169,7 @@ export function runTranscodeJob(
         };
       } else {
         abortListener = () => {
-          if (!resolved) {
-            const cancelMsg: WorkerRequest = { type: 'cancel', id: opts.id };
-            worker.postMessage(cancelMsg);
-          }
+          if (!resolved) requestCancel();
         };
         opts.signal.addEventListener('abort', abortListener);
       }
@@ -163,10 +186,7 @@ export function runTranscodeJob(
     worker.postMessage(transcodeMsg);
 
     // 既に aborted な signal の場合は transcode の直後に cancel を送る
-    if (opts.signal?.aborted) {
-      const cancelMsg: WorkerRequest = { type: 'cancel', id: opts.id };
-      worker.postMessage(cancelMsg);
-    }
+    if (opts.signal?.aborted) requestCancel();
   });
 }
 
@@ -174,7 +194,12 @@ export function runTranscodeJob(
 
 export type PeekJobResult =
   | { kind: 'peeked'; meta: PeekMeta }
-  | { kind: 'peekFailed'; error: string };
+  | {
+      kind: 'peekFailed';
+      error: string;
+      /** 期限内に終わらなかった。解析は Worker 内で動き続けているため、呼び出し側が止める。 */
+      timedOut?: true;
+    };
 
 const PEEK_TIMEOUT_MS = 10_000;
 
@@ -248,7 +273,7 @@ export function peekFile(worker: Worker, id: string, file: File): Promise<PeekJo
     };
 
     const timeoutId = globalThis.setTimeout(() => {
-      finish({ kind: 'peekFailed', error: 'peek timed out' });
+      finish({ kind: 'peekFailed', error: 'peek timed out', timedOut: true });
     }, PEEK_TIMEOUT_MS);
 
     worker.addEventListener('message', onMessage);

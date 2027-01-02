@@ -56,6 +56,7 @@ export const zhCN: Messages = {
       done: '{inputSize} → {outputSize} ({ratio}%)',
       doneNoOutput: '{size} · 已完成',
       failed: '此视频无法处理',
+      interrupted: '因连续中断，已停止处理',
       cancelled: '{size} · {status}',
     },
   },

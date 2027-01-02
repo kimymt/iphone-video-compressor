@@ -105,19 +105,22 @@ function releaseTranscodeWorker(w: Worker): void {
   inUseTranscode.delete(w);
 }
 
-/** Worker error 発火時に pool から drop。次の acquire で fresh worker が spawn される。 */
+/** Worker を pool から外して止める。次の acquire で fresh worker が spawn される。 */
+function discardWorker(w: Worker): void {
+  inUseTranscode.delete(w);
+  const idx = transcodePool.indexOf(w);
+  if (idx !== -1) transcodePool.splice(idx, 1);
+  if (peekWorker === w) peekWorker = null;
+  try {
+    w.terminate();
+  } catch {
+    /* terminate 失敗は無視 */
+  }
+}
+
+/** Worker error 発火時に pool から drop する。 */
 function registerWorkerErrorHandler(w: Worker): void {
-  w.addEventListener('error', () => {
-    inUseTranscode.delete(w);
-    const idx = transcodePool.indexOf(w);
-    if (idx !== -1) transcodePool.splice(idx, 1);
-    if (peekWorker === w) peekWorker = null;
-    try {
-      w.terminate();
-    } catch {
-      /* terminate 失敗は無視 */
-    }
-  });
+  w.addEventListener('error', () => discardWorker(w));
 }
 
 /**
@@ -197,6 +200,21 @@ async function tryDeleteFromOpfs(path: string): Promise<boolean> {
   }
 }
 
+/**
+ * 強制終了した Worker の書き込みロックが解放されるのを待つ上限。実行中の Worker が実際に止まるのは
+ * terminate() の少し後で、Chromium では約 2 秒かかる。CANCEL_TIMEOUT_MS と足しても
+ * deleteItemData の待ち時間 (10 秒) に収まる長さにすること。
+ */
+const LOCK_RELEASE_TIMEOUT_MS = 5_000;
+
+/** 強制終了した Worker が開いていた出力を、ロックの解放を待って消す。 */
+async function deleteOutputOfDiscardedWorker(path: string): Promise<void> {
+  const deadline = Date.now() + LOCK_RELEASE_TIMEOUT_MS;
+  while (!(await tryDeleteFromOpfs(path)) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+}
+
 function abortRunningJob(id: string): void {
   const ac = runningAbortControllers.get(id);
   if (ac) ac.abort();
@@ -220,7 +238,7 @@ export type QueueStoreActions = {
    * 実行中のジョブを cancel する。
    * - queued: 直接 cancelled に遷移 (Worker 未起動)
    * - starting/processing: abortController.abort()、Worker からの cancelled 応答で
-   *   runJob が status='cancelled' に遷移
+   *   runJob が status='cancelled' に遷移。応答がなければ期限後に Worker を強制終了して遷移する
    * - 既に terminal (done/failed/cancelled): no-op
    */
   cancel: (id: string) => Promise<void>;
@@ -272,6 +290,13 @@ export type AddResult =
 
 // ---- ヘルパー ----
 
+/**
+ * 処理中にアプリが終了した項目を、起動時に自動で再開する回数の上限。
+ * 解析や圧縮でアプリごと落ちる動画を毎回再開すると、起動のたびに落ち続け、画面から消すことも
+ * できなくなる。続けて中断した項目は failed で止め、再試行するか消すかを利用者に委ねる。
+ */
+export const MAX_AUTO_RESUMES = 1;
+
 function computeParallelism(): 1 | 2 {
   if (typeof navigator === 'undefined' || !navigator.hardwareConcurrency) return 1;
   return navigator.hardwareConcurrency >= 6 ? 2 : 1;
@@ -295,21 +320,34 @@ function patchItem(
  * A4 で決定したリセットロジック (Phase 2 から):
  * status === 'processing' || 'starting' のアイテムを 'queued' に戻し、
  * progress=0、startedAt=undefined、outputOpfsPath を OPFS から削除。
+ * 中断が MAX_AUTO_RESUMES を超えたアイテムは 'queued' ではなく 'failed' にする。
  */
 async function resetInProgressItems(items: QueueItem[]): Promise<QueueItem[]> {
   const resetItems: QueueItem[] = [];
   for (const item of items) {
     if (!item.deletionPending && (item.status === 'processing' || item.status === 'starting')) {
       const cleaned = await tryDeleteFromOpfs(item.outputOpfsPath || outputPath(item.id));
-      const reset: QueueItem = {
+      const interruptions = (item.interruptions ?? 0) + 1;
+      const base = {
         ...item,
-        status: 'queued',
         progress: 0,
         startedAt: undefined,
         outputOpfsPath: cleaned ? undefined : item.outputOpfsPath || outputPath(item.id),
         cleanupFailed: !cleaned,
         outputSize: undefined,
+        etaSec: undefined,
+        currentSec: undefined,
+        interruptions,
       };
+      const reset: QueueItem =
+        interruptions > MAX_AUTO_RESUMES
+          ? {
+              ...base,
+              status: 'failed',
+              error: `interrupted ${interruptions} times in a row`,
+              finishedAt: Date.now(),
+            }
+          : { ...base, status: 'queued' };
       resetItems.push(reset);
       await saveQueueItem(reset);
     } else {
@@ -407,7 +445,13 @@ export const useQueueStore = create<QueueStoreState & QueueStoreActions>((set, g
       // Promise.resolve().then() に包むことで OPFS write と並列に開始しつつ、add() 本体へ
       // 例外を伝播させない。
       const peekResult = Promise.resolve()
-        .then(() => peekFileImpl(getPeekWorker(), id, file))
+        .then(async () => {
+          const worker = getPeekWorker();
+          const result = await peekFileImpl(worker, id, file);
+          // 期限内に終わらない解析は裏で CPU とメモリを使い続けるため、Worker ごと止める。
+          if (result.kind === 'peekFailed' && result.timedOut) discardWorker(worker);
+          return result;
+        })
         .catch((error) => ({
           kind: 'peekFailed' as const,
           error: error instanceof Error ? error.message : String(error),
@@ -800,6 +844,12 @@ async function runJob(
       },
       signal: abortController.signal,
     });
+
+    if (result.kind === 'cancelled' && result.workerStuck) {
+      // pool に戻すと次の動画も止まる。出力を開いたままなので、後始末の前に止める。
+      discardWorker(worker);
+      await deleteOutputOfDiscardedWorker(outPath);
+    }
 
     if (removingItemIds.has(item.id) || get().items.find((i) => i.id === item.id)?.deletionPending) return;
 

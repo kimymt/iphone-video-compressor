@@ -56,6 +56,7 @@ export const en: Messages = {
       done: '{inputSize} → {outputSize} ({ratio}%)',
       doneNoOutput: '{size} · Done',
       failed: 'This video could not be processed',
+      interrupted: 'Stopped after repeated interruptions',
       cancelled: '{size} · {status}',
     },
   },
