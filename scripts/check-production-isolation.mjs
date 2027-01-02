@@ -11,6 +11,7 @@ async function inspect(directory) {
     if (/\.(js|html)$/.test(entry.name)) {
       const content = await readFile(file, 'utf8');
       assert(!/experimental-stream-ingest|pending-ingests/.test(content), `Development ingestion code shipped: ${file}`);
+      assert(!/__movieCompresser/.test(content), `E2E hooks shipped: ${file}`);
     }
   }
 }

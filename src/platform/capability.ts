@@ -7,9 +7,9 @@ export const DEV_OVERRIDE_VALUE = '1';
 /**
  * `?dev=1` クエリで全 capability を true に強制。
  * macOS Safari や Chrome での開発確認用。
- * 本番では決して使わない（PWA の HTTPS チェックで誤魔化されないように、
- * dev override は capability の値だけを変更し、Service Worker や OPFS の
- * 実際の API 呼び出しはそのまま挙動する）。
+ * 本番ビルドでも誰でも付けられるが、変わるのは capability の判定結果だけで、Service Worker や
+ * OPFS の API 呼び出しは実際の挙動のままになる。非対応の環境で付けても圧縮が失敗するだけで、
+ * できることは増えない。store を操作する E2E 用の機能はここに含めないこと (App.tsx)。
  */
 function hasDevOverride(): boolean {
   if (typeof window === 'undefined' || !window.location) return false;
