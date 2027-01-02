@@ -172,9 +172,11 @@ Use Cloudflare Tunnel to get an HTTPS URL, then open it on iPhone Safari.
 # Terminal A
 npm run dev
 # Terminal B
-cloudflared tunnel --url http://localhost:5173
-# → open the printed xxx.trycloudflare.com on iPhone Safari
+cloudflared tunnel --url http://localhost:5173 --allowed-mail you@example.com
+# → open the printed xxx.trycloudflare.com on iPhone Safari and enter the code sent to your email
 ```
+
+Pass your own address to `--allowed-mail` (requires a `cloudflared` release from October 2026 or later). Without it, anyone who knows the URL can read the files in the repository folder, including uncommitted ones. The dev server listens on localhost only, so devices on the same Wi-Fi cannot open it directly.
 
 Vite 5.4.12+ requires `server.allowedHosts` in `vite.config.ts` to include `.trycloudflare.com`.
 

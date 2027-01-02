@@ -55,9 +55,16 @@ export default defineConfig({
   worker: { format: 'es' },
   server: {
     port: 5173,
-    host: true,
-    // Cloudflare Tunnel (cloudflared --url http://localhost:5173) で iPhone 実機確認するため。
-    // Vite 5.4.12+ のセキュリティ強化で外部ホストはホワイトリスト化が必要。
+    // 待ち受けは localhost のみ。`host: true` にすると、`npm run dev` の実行中は同じ Wi-Fi の
+    // 端末から、未コミットの動画や .claude/settings.local.json まで無認証で読めてしまう。
+    // iPhone 実機確認は Cloudflare Tunnel で行う (Tunnel は localhost に接続するので影響しない)。
+    host: 'localhost',
+    // Vite 5.4.12+ のホスト検査を通すため、Tunnel のドメインを許可する。
+    // Tunnel の URL は知っている人なら誰でも開けるので、README のとおり --allowed-mail を付けること。
     allowedHosts: ['.trycloudflare.com'],
+    fs: {
+      // エージェントの個人設定を配信しない。指定すると Vite の既定値が置き換わるため、既定値も並べる。
+      deny: ['.env', '.env.*', '*.{crt,pem}', '**/.git/**', '**/.claude/**'],
+    },
   },
 });

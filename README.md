@@ -172,9 +172,11 @@ Cloudflare Tunnel で HTTPS URL を発行して iPhone Safari で開きます。
 # Terminal A
 npm run dev
 # Terminal B
-cloudflared tunnel --url http://localhost:5173
-# → 出力された xxx.trycloudflare.com を iPhone Safari で開く
+cloudflared tunnel --url http://localhost:5173 --allowed-mail you@example.com
+# → 出力された xxx.trycloudflare.com を iPhone Safari で開き、メールに届いた確認コードを入力する
 ```
+
+`--allowed-mail` には自分のメールアドレスを指定します（2026 年 10 月以降の `cloudflared` が必要です）。付けないと、URL を知る人なら誰でも、リポジトリのフォルダにある未コミットのファイルまで読めます。開発サーバーは localhost だけで待ち受けるため、同じ Wi-Fi の端末から直接は開けません。
 
 Vite 5.4.12+ のホスト制限により、`vite.config.ts` の `server.allowedHosts` に `.trycloudflare.com` を含めています。
 

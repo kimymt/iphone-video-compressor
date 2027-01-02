@@ -172,9 +172,11 @@ npm run test:e2e:offline    # build + preview 離線驗證
 # Terminal A
 npm run dev
 # Terminal B
-cloudflared tunnel --url http://localhost:5173
-# → 在 iPhone Safari 中開啟輸出的 xxx.trycloudflare.com
+cloudflared tunnel --url http://localhost:5173 --allowed-mail you@example.com
+# → 在 iPhone Safari 中開啟輸出的 xxx.trycloudflare.com，並輸入郵件中收到的驗證碼
 ```
+
+`--allowed-mail` 請填寫自己的電子郵件地址（需要 2026 年 10 月及以後的 `cloudflared`）。如果不加，任何知道該 URL 的人都能讀取儲存庫資料夾中的檔案，包括未提交的檔案。開發伺服器只監聽 localhost，因此同一 Wi-Fi 下的裝置無法直接開啟。
 
 Vite 5.4.12+ 的主機限制要求 `vite.config.ts` 的 `server.allowedHosts` 包含 `.trycloudflare.com`。
 
