@@ -4,10 +4,15 @@ import {
   readFromOpfs,
   deleteFromOpfs,
   getOpfsWritable,
-  listOutputs,
+  listStoredFiles,
   outputPath,
 } from './opfs';
-import { installMockOpfs, resetMockOpfs, getMockRoot } from '../../tests/helpers/mock-opfs';
+import {
+  failNextWriteAt,
+  installMockOpfs,
+  resetMockOpfs,
+  getMockRoot,
+} from '../../tests/helpers/mock-opfs';
 
 // JSDOM の File/Blob は .text() が無く、Response も nested Blob を扱えない。
 // FileReader 経由で内容を読む。
@@ -55,6 +60,17 @@ describe('opfs.ts', () => {
       const text = await fileToText(restored);
       expect(text).toBe('hello world');
     });
+
+    it.each(['createWritable', 'write', 'close'] as const)(
+      '%s に失敗したら本来の失敗理由を返し、ファイルを残さない',
+      async (stage) => {
+        await writeInputToOpfs(new File(['keep'], 'a.mov'), 'existing');
+        const error = new DOMException('disk full', 'QuotaExceededError');
+        failNextWriteAt(stage, error);
+        await expect(writeInputToOpfs(new File(['private'], 'b.mov'), 'broken')).rejects.toBe(error);
+        expect(await listStoredFiles()).toEqual(['inputs/existing.mov']);
+      },
+    );
   });
 
   describe('deleteFromOpfs', () => {
@@ -97,17 +113,17 @@ describe('opfs.ts', () => {
     });
   });
 
-  describe('listOutputs', () => {
-    it('outputs/ 内のファイル名一覧', async () => {
-      await getOpfsWritable('outputs/a.mp4').then((w) => w.close());
+  describe('listStoredFiles', () => {
+    it('inputs/ と outputs/ のファイルをパスで返し、ほかのディレクトリは含めない', async () => {
+      await writeInputToOpfs(new File(['x'], 'a.mov'), 'a');
       await getOpfsWritable('outputs/b.mp4').then((w) => w.close());
-      const names = await listOutputs();
-      expect(names.sort()).toEqual(['a.mp4', 'b.mp4']);
+      await getOpfsWritable('journal/c.json').then((w) => w.close());
+      expect(await listStoredFiles()).toEqual(['inputs/a.mov', 'outputs/b.mp4']);
     });
 
-    it('outputs/ が空 or 未作成なら空配列', async () => {
-      const names = await listOutputs();
-      expect(names).toEqual([]);
+    it('どちらも未作成なら空配列を返し、ディレクトリを作らない', async () => {
+      expect(await listStoredFiles()).toEqual([]);
+      expect(getMockRoot().countEntries()).toBe(0);
     });
   });
 

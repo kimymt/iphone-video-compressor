@@ -17,8 +17,11 @@ import {
   installMockOpfs,
   resetMockOpfs,
   getMockRoot,
+  failNextWriteAt,
 } from '../../tests/helpers/mock-opfs';
-import { getOpfsWritable, readFromOpfs } from '../db/opfs';
+import { installMockLocks } from '../../tests/helpers/mock-locks';
+import { runIfNoImport, withImportLock } from '../platform/importLock';
+import { getOpfsWritable, listStoredFiles, readFromOpfs } from '../db/opfs';
 import type { QueueItem } from '../lib/types';
 import type {
   TranscodeJobOptions,
@@ -270,6 +273,74 @@ describe('queueStore', () => {
       expect(useQueueStore.getState().initialized).toBe(true);
       expect(useQueueStore.getState().items.map((i) => i.id)).toEqual(['persisted']);
       expect(mockEnv.jobs.filter((j) => j.options.id === 'persisted')).toHaveLength(1);
+    });
+  });
+
+  describe('起動時の残存ファイル清掃', () => {
+    const KNOWN = '11111111-1111-4111-8111-111111111111';
+    const ORPHAN = '22222222-2222-4222-8222-222222222222';
+    const put = (path: string) => getOpfsWritable(path).then((w) => w.close());
+
+    beforeEach(async () => {
+      installMockLocks();
+      await saveQueueItem(makeItem(KNOWN, 'failed', { outputOpfsPath: `outputs/${KNOWN}.mp4` }));
+      await put(`inputs/${KNOWN}.mov`);
+      await put(`outputs/${KNOWN}.mp4`);
+      await put(`inputs/${ORPHAN}.mov`);
+      await put(`outputs/${ORPHAN}.mp4`);
+    });
+
+    it('対応する項目が無い動画だけを消し、項目のあるものと別の名前のものは残す', async () => {
+      await put('inputs/validation-1.mp4');
+      await put(`journal/${ORPHAN}.json`);
+      await useQueueStore.getState().init();
+      expect(await listStoredFiles()).toEqual([
+        `inputs/${KNOWN}.mov`, 'inputs/validation-1.mp4', `outputs/${KNOWN}.mp4`,
+      ]);
+      await expect(readFromOpfs(`journal/${ORPHAN}.json`)).resolves.toBeDefined();
+    });
+
+    it('別タブが取り込んでいる間は消さない', async () => {
+      await withImportLock(() => useQueueStore.getState().init());
+      expect(await listStoredFiles()).toContain(`inputs/${ORPHAN}.mov`);
+    });
+
+    it('取り込み中は、書き込み済みで未登録の動画を別タブに消されないようロックを保持する', async () => {
+      await useQueueStore.getState().init();
+      const save = indexeddb.saveQueueItem;
+      let sweptDuringImport: boolean | undefined;
+      const spy = vi.spyOn(indexeddb, 'saveQueueItem').mockImplementationOnce(async (item) => {
+        sweptDuringImport = await runIfNoImport(async () => {});
+        await save(item);
+      });
+      const result = await useQueueStore.getState().add([new File(['x'], 'a.mov')], 'standard-hevc');
+      expect(result.ok).toBe(true);
+      expect(sweptDuringImport).toBe(false);
+      spy.mockRestore();
+    });
+
+    it('起動処理の途中で別タブが登録した動画は消さない', async () => {
+      // 1 回目 (キューの復元) の直後に登録を終えた状況
+      const load = indexeddb.loadAllQueueItems;
+      const spy = vi.spyOn(indexeddb, 'loadAllQueueItems').mockImplementationOnce(async () => {
+        const items = await load();
+        await saveQueueItem(makeItem(ORPHAN, 'queued'));
+        return items;
+      });
+      await useQueueStore.getState().init();
+      expect(await listStoredFiles()).toContain(`inputs/${ORPHAN}.mov`);
+      spy.mockRestore();
+    });
+
+    it('清掃に失敗しても起動し、キューの処理を始める', async () => {
+      await saveQueueItem(makeItem('next', 'queued'));
+      const inputs = await getMockRoot().getDirectoryHandle('inputs');
+      const spy = vi.spyOn(inputs, 'removeEntry').mockRejectedValue(new DOMException('locked', 'NoModificationAllowedError'));
+      await useQueueStore.getState().init();
+      await flush();
+      expect(useQueueStore.getState().initialized).toBe(true);
+      expect(mockEnv.jobs.map((j) => j.options.id)).toEqual(['next']);
+      spy.mockRestore();
     });
   });
 
@@ -604,6 +675,30 @@ describe('queueStore', () => {
       await flush();
       expect(useQueueStore.getState().items.map(item => item.fileName)).toEqual(['first.mov']);
       expect(mockEnv.jobs).toHaveLength(1);
+    });
+
+    it('書き込みの途中で失敗した動画を端末に残さない', async () => {
+      failNextWriteAt('write', new Error('disk full'));
+      const result = await useQueueStore.getState().add([new File(['x'], 'a.mov')], 'standard-hevc');
+      expect(result).toMatchObject({ ok: false, reason: 'opfs-write-failed', error: 'disk full' });
+      expect(await listStoredFiles()).toEqual([]);
+    });
+
+    it('IndexedDB に登録できなかった動画を端末に残さず、登録済みの動画は処理する', async () => {
+      const save = indexeddb.saveQueueItem;
+      const spy = vi.spyOn(indexeddb, 'saveQueueItem')
+        .mockImplementationOnce(save)
+        .mockRejectedValueOnce(new Error('idb full'));
+      const result = await useQueueStore.getState().add([
+        new File(['first'], 'first.mov'), new File(['second'], 'second.mov'),
+      ], 'standard-hevc');
+      expect(result).toMatchObject({ ok: false, reason: 'opfs-write-failed', error: 'idb full' });
+      await flush();
+      const items = useQueueStore.getState().items;
+      expect(items.map((item) => item.fileName)).toEqual(['first.mov']);
+      expect(mockEnv.jobs).toHaveLength(1);
+      expect(await listStoredFiles()).toEqual([`inputs/${items[0]!.id}.mov`]);
+      spy.mockRestore();
     });
 
     it('OPFS 書き込み失敗 → ok:false / reason: opfs-write-failed', async () => {

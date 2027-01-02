@@ -8,6 +8,7 @@ import type { QueueItem, PresetKey, Preset } from '../lib/types';
 import {
   writeInputToOpfs,
   deleteFromOpfs,
+  listStoredFiles,
   readFromOpfs,
   outputPath,
 } from '../db/opfs';
@@ -24,6 +25,7 @@ import {
   setSetting,
 } from '../db/indexeddb';
 import { hasEnoughQuota } from '../platform/storage';
+import { runIfNoImport, withImportLock } from '../platform/importLock';
 import { findPreset } from '../lib/presets';
 import { withViewTransition } from '../lib/viewTransition';
 import {
@@ -357,6 +359,24 @@ async function resetInProgressItems(items: QueueItem[]): Promise<QueueItem[]> {
   return resetItems;
 }
 
+/** アプリが書くファイルの名前は必ず {項目の id}.{拡張子}。ほかの名前のファイルには触らない。 */
+const OWN_FILE_PATTERN = /^(?:inputs|outputs)\/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\./;
+
+/**
+ * 対応する項目が無い動画を OPFS から消す。
+ * 取り込みの途中でアプリが落ちると、画面に出ず利用者が消すこともできない動画が残るため。
+ */
+async function sweepOrphanedFiles(): Promise<void> {
+  await runIfNoImport(async () => {
+    // ロックを取った後に読む。先に読むと、その間に別タブが登録を終えた動画を消してしまう。
+    const knownIds = new Set((await loadAllQueueItems()).map((item) => item.id));
+    for (const path of await listStoredFiles()) {
+      const id = OWN_FILE_PATTERN.exec(path)?.[1];
+      if (id !== undefined && !knownIds.has(id)) await tryDeleteFromOpfs(path);
+    }
+  });
+}
+
 // ---- Store 本体 ----
 
 export const useQueueStore = create<QueueStoreState & QueueStoreActions>((set, get) => ({
@@ -400,6 +420,8 @@ export const useQueueStore = create<QueueStoreState & QueueStoreActions>((set, g
             });
           }
         }
+        // 清掃の失敗は次の起動で再試行できるので、起動を止めない。
+        await sweepOrphanedFiles().catch(() => {});
         get().processNext();
       })().catch((error) => {
         initInFlight = null;
@@ -438,50 +460,53 @@ export const useQueueStore = create<QueueStoreState & QueueStoreActions>((set, g
     const newItems: QueueItem[] = [];
     const peekJobs: Array<{ id: string; result: ReturnType<PeekFn> }> = [];
     const now = Date.now();
-    let writeError: string | null = null;
-    for (const file of files) {
-      const id = crypto.randomUUID();
-      // Worker 生成や postMessage の同期例外も peekFailed に正規化する。
-      // Promise.resolve().then() に包むことで OPFS write と並列に開始しつつ、add() 本体へ
-      // 例外を伝播させない。
-      const peekResult = Promise.resolve()
-        .then(async () => {
-          const worker = getPeekWorker();
-          const result = await peekFileImpl(worker, id, file);
-          // 期限内に終わらない解析は裏で CPU とメモリを使い続けるため、Worker ごと止める。
-          if (result.kind === 'peekFailed' && result.timedOut) discardWorker(worker);
-          return result;
-        })
-        .catch((error) => ({
-          kind: 'peekFailed' as const,
-          error: error instanceof Error ? error.message : String(error),
-        }));
-      peekJobs.push({ id, result: peekResult });
+    const importFiles = async (): Promise<string | null> => {
+      for (const file of files) {
+        const id = crypto.randomUUID();
+        // Worker 生成や postMessage の同期例外も peekFailed に正規化する。
+        // Promise.resolve().then() に包むことで OPFS write と並列に開始しつつ、add() 本体へ
+        // 例外を伝播させない。
+        const peekResult = Promise.resolve()
+          .then(async () => {
+            const worker = getPeekWorker();
+            const result = await peekFileImpl(worker, id, file);
+            // 期限内に終わらない解析は裏で CPU とメモリを使い続けるため、Worker ごと止める。
+            if (result.kind === 'peekFailed' && result.timedOut) discardWorker(worker);
+            return result;
+          })
+          .catch((error) => ({
+            kind: 'peekFailed' as const,
+            error: error instanceof Error ? error.message : String(error),
+          }));
+        peekJobs.push({ id, result: peekResult });
 
-      let inputOpfsPath: string;
-      try {
-        inputOpfsPath = await writeInputToOpfs(file, id);
-      } catch (err) {
-        // Earlier files are already durable. Publish and process those before
-        // reporting this failure; otherwise they stay invisible until reload.
-        writeError = err instanceof Error ? err.message : String(err);
-        break;
+        let inputOpfsPath: string | null = null;
+        try {
+          inputOpfsPath = await writeInputToOpfs(file, id);
+          const item: QueueItem = {
+            id,
+            fileName: file.name,
+            inputSize: file.size,
+            inputOpfsPath,
+            progress: 0,
+            preset,
+            addedAt: now + addedIds.length,
+            status: 'queued',
+          };
+          await saveQueueItem(item);
+          addedIds.push(id);
+          newItems.push(item);
+        } catch (err) {
+          // 登録できなかった動画を、画面に出ないまま端末に残さない。
+          if (inputOpfsPath !== null) await tryDeleteFromOpfs(inputOpfsPath);
+          // Earlier files are already durable. Publish and process those before
+          // reporting this failure; otherwise they stay invisible until reload.
+          return err instanceof Error ? err.message : String(err);
+        }
       }
-
-      const item: QueueItem = {
-        id,
-        fileName: file.name,
-        inputSize: file.size,
-        inputOpfsPath,
-        progress: 0,
-        preset,
-        addedAt: now + addedIds.length,
-        status: 'queued',
-      };
-      await saveQueueItem(item);
-      addedIds.push(id);
-      newItems.push(item);
-    }
+      return null;
+    };
+    const writeError = await withImportLock(importFiles);
 
     // 全 OPFS write 完了後、1 トランジションでまとめて反映 (全アイテム並列 slide-in)
     if (newItems.length > 0) {

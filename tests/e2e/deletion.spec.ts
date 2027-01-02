@@ -46,9 +46,9 @@ test('削除失敗した動画は警告と管理情報を残し、再起動で�
   })).toBe('synthetic private video');
 
   // reload で合成ロックが消える。保存された削除要求から自動で再試行する。
+  // 起動直後はキューの復元前でも空表示になるため、先に実体が消えるのを待つ。
   await page.reload();
-  await expect(page.getByTestId('empty-state')).toBeVisible();
-  expect(await page.evaluate(async () => {
+  await expect.poll(() => page.evaluate(async () => {
     const root = await navigator.storage.getDirectory();
     const outputs = await root.getDirectoryHandle('outputs');
     try {
@@ -59,4 +59,5 @@ test('削除失敗した動画は警告と管理情報を残し、再起動で�
       throw error;
     }
   })).toBe(true);
+  await expect(page.getByTestId('empty-state')).toBeVisible();
 });
